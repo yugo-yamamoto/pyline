@@ -302,8 +302,7 @@ class App:
         self.chat_title = ttk.Label(right, text="トークを選択してください",
                                     font=(self.font_family, 12, "bold"))
         self.chat_title.pack(fill="x", pady=(0, 4))
-        mf = ttk.Frame(right)
-        mf.pack(fill="both", expand=True)
+        mf = ttk.Frame(right)   # pack は入力欄の後（入力欄を優先して確保するため）
         self.msg_text = tk.Text(mf, wrap="word", state="disabled",
                                 font=(self.font_family, 10), padx=self.px(8), pady=self.px(6),
                                 bg="#8cabd8")
@@ -321,14 +320,18 @@ class App:
                         lmargin1=self.px(120), lmargin2=self.px(120),
                         rmargin=self.px(4), spacing3=self.px(8))
 
+        # 下端から先に確保する。tkinter は後から pack した部品から縮めるので、
+        # 入力欄を先に置けば、狭いときはメッセージ表示の方が縮む。
+        ttk.Label(right, text="Shift+Enter で改行", foreground="#888").pack(
+            side="bottom", anchor="e")
         inp = ttk.Frame(right)
-        inp.pack(fill="x", pady=(4, 0))
+        inp.pack(side="bottom", fill="x", pady=(self.px(4), 0))
         self.input = tk.Text(inp, height=3, wrap="word", font=(self.font_family, 10))
         self.input.pack(side="left", fill="x", expand=True)
         self.input.bind("<Return>", self._on_enter)
         self.send_btn = ttk.Button(inp, text="送信\n(Enter)", command=self.send)
-        self.send_btn.pack(side="right", fill="y", padx=(4, 0))
-        ttk.Label(right, text="Shift+Enter で改行", foreground="#888").pack(anchor="e")
+        self.send_btn.pack(side="right", fill="y", padx=(self.px(4), 0))
+        mf.pack(fill="both", expand=True)
         pane.add(right, weight=3)
         return f
 
