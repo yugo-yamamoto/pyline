@@ -14,6 +14,9 @@ Python + tkinter で作った最小の LINE クライアント（テキストの
 uv run pyline.py    # Windows のターミナルから直接
 ```
 
+Windows のデスクトップの `PyLine` ショートカットからも起動できます（`uvw.exe run \\wsl.localhost\...\pyline.py`。
+コンソールは出ません。アイコンは `pyline.ico`）。
+
 WSL 内の uv で起動した Python の Tk は Xft 非対応で、日本語が `\uXXXX` と表示されてしまいます。
 
 ## できること
