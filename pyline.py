@@ -4,6 +4,7 @@
 #   "requests",
 #   "cryptography",
 #   "qrcode",
+#   "pillow",
 # ]
 # ///
 """PyLine — Python + tkinter の最小 LINE クライアント（テキストのみ）。
@@ -38,6 +39,7 @@ FONT_ROLES = {"body": (10, "normal"), "small": (8, "normal"), "log": (9, "normal
               "title": (12, "bold"), "heading": (13, "normal"), "pin": (28, "bold")}
 POLL_INTERVAL = 5          # 秒。短くしすぎるとアカウント制限のリスクがある
 STICKER_MAX_PX = 140       # スタンプの最大表示サイズ（100% 基準）
+FLEX_IMAGE_MAX_PX = 240    # Flex 内の画像の最大表示サイズ（100% 基準）
 JP_FONTS = ["Yu Gothic UI", "游ゴシック", "Yu Gothic", "Meiryo", "メイリオ",
             "BIZ UDGothic", "Noto Sans CJK JP", "Noto Sans JP", "IPAexGothic",
             "TakaoPGothic"]
@@ -66,9 +68,9 @@ class App:
         self.current = None
         self.polling = False
         self.name_lookup_pending = set()
-        self.sticker_images = {}   # STKID -> PhotoImage（参照を持たないと消える）
-        self.sticker_pending = set()
-        self.sticker_failed = {}   # STKID -> 再試行してよい時刻（inf なら諦める）
+        self.images = {}           # "stk:ID" / "url:URL" -> PhotoImage（参照を持たないと消える）
+        self.image_pending = set()
+        self.image_failed = {}     # キー -> 再試行してよい時刻（inf なら諦める）
 
         self._build_log_area()
         self.login_frame = self._build_login()
@@ -532,6 +534,9 @@ class App:
                     unknown.add(m["from"])
                     name = m["from"][:8] + "…"
                 t.insert("end", f"{name}  {ts}\n", "meta")
+            if m.get("flex"):
+                self._render_flex(t, m["flex"], mine)
+                continue
             img = self.sticker_image(m.get("sticker_id"))
             if img is not None:
                 # 画像は吹き出しの背景なしで、左右寄せだけ合わせる
@@ -547,39 +552,81 @@ class App:
         t.see("end")
         self.lookup_names(unknown)
 
-    # ------------------------------------------------------------------ スタンプ
+    def _render_flex(self, t, flex, mine):
+        """Flex メッセージ: 代替テキスト → 文字と画像を出現順に縦に並べる。"""
+        bubble = "me" if mine else "other"
+        img_tag = "sticker_me" if mine else "sticker_other"
+        texts = [f"【{flex['alt']}】"] if flex.get("alt") else []
+
+        def flush():
+            if texts:
+                t.insert("end", " " + "\n ".join(texts) + " \n", bubble)
+                texts.clear()
+
+        for kind, value in flex.get("items", []):
+            if kind == "text":
+                texts.append(value)
+                continue
+            img = self.flex_image(value)
+            if img is None:
+                texts.append("[画像]")        # 取得中・取得失敗
+                continue
+            flush()
+            start = t.index("end-1c")
+            t.image_create("end", image=img)
+            t.insert("end", "\n")
+            t.tag_add(img_tag, start, "end-1c")
+        if not texts and not flex.get("items"):
+            texts.append("[Flexメッセージ]")
+        flush()
+
+    # ------------------------------------------------------------------ 画像（スタンプ・Flex）
     def sticker_image(self, stkid):
-        """読み込み済みなら PhotoImage を返す。未取得なら取得を始めて None。"""
         if not stkid:
             return None
-        img = self.sticker_images.get(stkid)
+        return self.remote_image(f"stk:{stkid}",
+                                 lambda: self.client.fetch_sticker(stkid),
+                                 subsample_to=self.px(STICKER_MAX_PX))
+
+    def flex_image(self, url):
+        limit = self.px(FLEX_IMAGE_MAX_PX)
+        return self.remote_image(f"url:{url}",
+                                 lambda: self.client.fetch_image(url, limit))
+
+    def remote_image(self, key, fetch, subsample_to=None):
+        """読み込み済みなら PhotoImage を返す。未取得なら裏で取得を始めて None。
+
+        fetch はワーカースレッドで PNG/GIF のバイト列を返す関数。
+        取得できたら再描画する。subsample_to を指定すると、標準 PhotoImage の
+        整数分の 1 縮小でそのサイズ以内に収める。
+        """
+        img = self.images.get(key)
         if img is not None:
             return img
-        if time.time() < self.sticker_failed.get(stkid, 0):
+        if time.time() < self.image_failed.get(key, 0):
             return None            # 失敗直後は再試行しない（次の再描画で再挑戦）
-        if stkid not in self.sticker_pending:
-            self.sticker_pending.add(stkid)
+        if key not in self.image_pending:
+            self.image_pending.add(key)
 
             def ok(data):
-                self.sticker_pending.discard(stkid)
+                self.image_pending.discard(key)
                 try:
                     img = tk.PhotoImage(data=data)   # Tk 8.6 は PNG を標準で読める
                 except tk.TclError as e:
-                    self.log(f"スタンプ画像を読めません stkid={stkid}: {e}")
-                    self.sticker_failed[stkid] = float("inf")   # 画像が壊れている
+                    self.log(f"画像を読めません {key[:60]}: {e}")
+                    self.image_failed[key] = float("inf")   # 画像が壊れている
                     return
-                # 標準の PhotoImage は整数分の 1 にしか縮小できない
-                limit = self.px(STICKER_MAX_PX)
-                factor = max(1, -(-max(img.width(), img.height()) // limit))
-                if factor > 1:
-                    img = img.subsample(factor)
-                self.sticker_images[stkid] = img
+                if subsample_to:
+                    factor = max(1, -(-max(img.width(), img.height()) // subsample_to))
+                    if factor > 1:
+                        img = img.subsample(factor)
+                self.images[key] = img
                 self.render_messages()
 
             def err(_e):
-                self.sticker_pending.discard(stkid)
-                self.sticker_failed[stkid] = time.time() + 30   # 通信エラーは 30 秒後に再試行
-            self.bg(lambda: self.client.fetch_sticker(stkid), ok, err)
+                self.image_pending.discard(key)
+                self.image_failed[key] = time.time() + 30   # 通信エラーは 30 秒後に再試行
+            self.bg(fetch, ok, err)
         return None
 
     def lookup_names(self, mids):

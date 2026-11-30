@@ -8,6 +8,7 @@
 """
 import base64
 import hashlib
+import io
 import json
 import os
 import struct
@@ -24,6 +25,9 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.serialization import (
     Encoding, NoEncryption, PrivateFormat, PublicFormat)
+from PIL import Image
+
+Image.MAX_IMAGE_PIXELS = 40_000_000   # 巨大画像（展開爆弾）を拒否する
 
 from thrift_compact import LineError, T, as_bytes, pack, unpack, unpack_struct
 
@@ -49,6 +53,10 @@ CTYPE_STICKER = 7
 # スタンプの静止画（参考リポジトリと同じ公開 CDN。認証不要）
 STICKER_URL = ("https://stickershop.line-scdn.net/stickershop/v1/sticker/"
                "{stkid}/android/sticker.png")
+
+CTYPE_FLEX = 22
+IMAGE_MAX_BYTES = 5 * 1024 * 1024    # Flex 内の画像の取得上限
+FLEX_MAX_IMAGES = 6                  # 1 メッセージあたりに取得する画像の上限
 
 OP_SEND_MESSAGE = 25
 OP_RECEIVE_MESSAGE = 26
@@ -96,6 +104,60 @@ def aes_cbc_decrypt(key, iv, data):
 def pkcs7_unpad(data):
     u = sym_padding.PKCS7(128).unpadder()
     return u.update(data) + u.finalize()
+
+
+def parse_flex(meta):
+    """Flex メッセージから代替テキストと、文字・画像を出現順に取り出す（レイアウトは無視）。
+
+    戻り値: {"alt": str, "items": [("text", str) | ("image", url), ...]}
+    """
+    items = []
+
+    def walk(node):
+        if isinstance(node, list):
+            for x in node:
+                walk(x)
+            return
+        if not isinstance(node, dict):
+            return
+        t = node.get("type")
+        if t == "bubble":
+            for part in ("header", "hero", "body", "footer"):
+                walk(node.get(part))
+        elif t == "text":
+            text = node.get("text") or "".join(
+                s.get("text", "") for s in node.get("contents") or []
+                if isinstance(s, dict))
+            if text.strip():
+                items.append(("text", text.strip()))
+        elif t == "button":
+            label = (node.get("action") or {}).get("label")
+            if label:
+                items.append(("text", f"［{label}］"))
+        elif t == "image":
+            if node.get("url"):
+                items.append(("image", node["url"]))
+        elif t == "video":
+            if node.get("previewUrl"):
+                items.append(("image", node["previewUrl"]))
+        else:   # carousel / box など
+            walk(node.get("contents"))
+
+    try:
+        walk(json.loads(meta.get("FLEX_JSON") or "{}"))
+    except (ValueError, TypeError):
+        pass
+    # 画像は上限まで。超えた分は数だけ文字で示す
+    out, n_img = [], 0
+    for kind, v in items:
+        if kind == "image":
+            n_img += 1
+            if n_img > FLEX_MAX_IMAGES:
+                continue
+        out.append((kind, v))
+    if n_img > FLEX_MAX_IMAGES:
+        out.append(("text", f"（ほか画像 {n_img - FLEX_MAX_IMAGES} 枚）"))
+    return {"alt": str(meta.get("ALT_TEXT") or "").strip(), "items": out}
 
 
 def b64e(b):
@@ -358,6 +420,8 @@ class LineClient:
             stkid = str(meta.get("STKID") or "").strip()
             if stkid.isdigit():
                 msg["sticker_id"] = stkid
+        if msg["ctype"] == CTYPE_FLEX and isinstance(meta, dict):
+            msg["flex"] = parse_flex(meta)
         if m.get(20):
             try:
                 msg["text"] = self.decrypt(m)
@@ -381,6 +445,36 @@ class LineClient:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(r.content)
         return r.content
+
+    def fetch_image(self, url, max_px):
+        """Flex 内の画像を取得し、max_px 以内に縮小した PNG バイト列を返す。
+
+        Tk 標準の PhotoImage は JPEG を読めないので、Pillow で PNG に変換する。
+        元データは ~/.pyline/images に URL のハッシュ名でキャッシュする。
+        """
+        if not isinstance(url, str) or not url.startswith("https://"):
+            raise ValueError("https 以外の画像 URL は取得しません")
+        path = self.path.parent / "images" / hashlib.sha256(url.encode()).hexdigest()
+        if path.exists() and path.stat().st_size > 0:
+            raw = path.read_bytes()
+        else:
+            with self._http().get(url, timeout=(10, 30), stream=True) as r:
+                r.raise_for_status()
+                buf = bytearray()
+                for chunk in r.iter_content(64 * 1024):
+                    buf += chunk
+                    if len(buf) > IMAGE_MAX_BYTES:
+                        raise ValueError(f"画像が大きすぎます (> {IMAGE_MAX_BYTES} bytes)")
+            raw = bytes(buf)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(raw)
+        with Image.open(io.BytesIO(raw)) as im:
+            im.seek(0)                      # GIF/APNG などは最初の 1 コマ
+            im = im.convert("RGBA")
+            im.thumbnail((max_px, max_px))
+            out = io.BytesIO()
+            im.save(out, "PNG")
+        return out.getvalue()
 
     @staticmethod
     def display_text(msg):
