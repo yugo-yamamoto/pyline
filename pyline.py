@@ -21,6 +21,7 @@ import threading
 import time
 import tkinter as tk
 import traceback
+import webbrowser
 from datetime import datetime
 from pathlib import Path
 from tkinter import font as tkfont
@@ -402,6 +403,7 @@ class App:
         t.tag_configure("sticker_other", lmargin1=self.px(4), spacing3=self.px(8))
         t.tag_configure("sticker_me", justify="right", rmargin=self.px(4),
                         spacing3=self.px(8))
+        t.tag_configure("link", foreground="#0645ad", underline=True)
 
         # 下端から先に確保する。tkinter は後から pack した部品から縮めるので、
         # 入力欄を先に置けば、狭いときはメッセージ表示の方が縮む。
@@ -550,7 +552,7 @@ class App:
         t.configure(state="normal")
         t.delete("1.0", "end")
         # 前回の描画で作った画像クリック用タグ（とバインド）を捨てる
-        old = [tag for tag in t.tag_names() if tag.startswith("img")]
+        old = [tag for tag in t.tag_names() if tag.startswith(("img", "lnk"))]
         if old:
             t.tag_delete(*old)
         msgs = sorted(self.messages.get(self.current, {}).values(),
@@ -569,6 +571,9 @@ class App:
                 t.insert("end", f"{name}  {ts}\n", "meta")
             if m.get("flex"):
                 self._render_flex(t, m["flex"], mine)
+                continue
+            if m.get("rich"):
+                self._render_rich(t, m["rich"], mine)
                 continue
             img = self.sticker_image(m.get("sticker_id"))
             if img is not None:
@@ -606,6 +611,43 @@ class App:
         if not texts and not flex.get("items"):
             texts.append("[Flexメッセージ]")
         flush()
+
+    def _render_rich(self, t, rich, mine):
+        """リッチメッセージ: 代替テキスト → 画像 → リンク一覧（クリックでブラウザ）。"""
+        bubble = "me" if mine else "other"
+        alt = f"【{rich['alt']}】" if rich.get("alt") else "[リッチメッセージ]"
+        t.insert("end", f" {alt} \n", bubble)
+        for cands in rich.get("images", []):
+            primary, fallbacks = cands[0], tuple(cands[1:])
+            img = self.flex_image(primary, fallbacks)
+            if img is None:
+                t.insert("end", " [画像] \n", bubble)   # 取得中・取得失敗
+            else:
+                self._insert_image(t, img, mine,
+                                   lambda u=primary: self.client.image_file(u))
+        links = rich.get("links", [])
+        for i, (label, url) in enumerate(links, 1):
+            self._insert_link(t, label or f"リンク{i if len(links) > 1 else ''}",
+                              url, bubble)
+
+    def _insert_link(self, t, label, url, bubble):
+        """クリックで既定ブラウザを開くリンク行（ラベル＋ホスト名）。"""
+        self._img_seq = getattr(self, "_img_seq", 0) + 1
+        click_tag = f"lnk{self._img_seq}"
+        host = url.split("/")[2] if "://" in url else url
+        t.insert("end", " 🔗 ", bubble)
+        t.insert("end", f"{label}（{host}）", (bubble, "link", click_tag))
+        t.insert("end", " \n", bubble)
+        t.tag_bind(click_tag, "<Button-1>", lambda e: self.open_url(url))
+        t.tag_bind(click_tag, "<Enter>", lambda e: t.configure(cursor="hand2"))
+        t.tag_bind(click_tag, "<Leave>", lambda e: t.configure(cursor=""))
+
+    def open_url(self, url):
+        if not url.startswith(("https://", "http://")):
+            self.log(f"開けない URL です: {url[:60]}")
+            return
+        webbrowser.open(url)
+        self.log(f"ブラウザで開きました: {url.split('/')[2]}")
 
     def _insert_image(self, t, img, mine, file_fn):
         """画像を 1 行に置く（吹き出しの背景なし・左右寄せのみ）。
@@ -646,10 +688,10 @@ class App:
                                  lambda: self.client.fetch_sticker(stkid),
                                  subsample_to=self.px(STICKER_MAX_PX))
 
-    def flex_image(self, url):
+    def flex_image(self, url, fallbacks=()):
         limit = self.px(FLEX_IMAGE_MAX_PX)
-        return self.remote_image(f"url:{url}",
-                                 lambda: self.client.fetch_image(url, limit))
+        return self.remote_image(
+            f"url:{url}", lambda: self.client.fetch_image(url, limit, fallbacks))
 
     def remote_image(self, key, fetch, subsample_to=None):
         """読み込み済みなら PhotoImage を返す。未取得なら裏で取得を始めて None。

@@ -55,6 +55,7 @@ STICKER_URL = ("https://stickershop.line-scdn.net/stickershop/v1/sticker/"
                "{stkid}/android/sticker.png")
 
 CTYPE_FLEX = 22
+CTYPE_RICH = 17                      # リッチメッセージ（画像＋タップ領域のリンク）
 IMAGE_MAX_BYTES = 5 * 1024 * 1024    # Flex 内の画像の取得上限
 FLEX_MAX_IMAGES = 6                  # 1 メッセージあたりに取得する画像の上限
 IMAGE_EXT = {"JPEG": "jpg", "PNG": "png", "GIF": "gif", "WEBP": "webp", "BMP": "bmp"}
@@ -159,6 +160,44 @@ def parse_flex(meta):
     if n_img > FLEX_MAX_IMAGES:
         out.append(("text", f"（ほか画像 {n_img - FLEX_MAX_IMAGES} 枚）"))
     return {"alt": str(meta.get("ALT_TEXT") or "").strip(), "items": out}
+
+
+def parse_rich(meta):
+    """リッチメッセージ（contentType 17）から代替テキスト・画像 URL 候補・リンクを取り出す。
+
+    戻り値: {"alt": str, "images": [[候補URL, ...], ...], "links": [(ラベル, URL), ...]}
+    画像は DOWNLOAD_URL に幅（/1040）を付けた形で配られることが多く、
+    付けないと 404 になる場合があるので、/1040 → そのまま の順で試す。
+    """
+    images, links = [], []
+    du = str(meta.get("DOWNLOAD_URL") or "").strip()
+    if du.startswith("https://"):
+        images.append([du.rstrip("/") + "/1040", du])
+    try:
+        mk = json.loads(meta.get("MARKUP_JSON") or "{}")
+    except (ValueError, TypeError):
+        mk = {}
+    if not isinstance(mk, dict):
+        mk = {}
+
+    def add_link(label, uri):
+        if isinstance(uri, str) and uri.startswith(("https://", "http://")) \
+                and uri not in (u for _, u in links):
+            links.append((label or "", uri))
+
+    for act in (mk.get("actions") or {}).values() if isinstance(mk.get("actions"), dict) else []:
+        if isinstance(act, dict):
+            add_link("", (act.get("params") or {}).get("linkUri"))
+    for scene in (mk.get("scenes") or {}).values() if isinstance(mk.get("scenes"), dict) else []:
+        video = scene.get("video") if isinstance(scene, dict) else None
+        if isinstance(video, dict):
+            prev = video.get("previewUri")
+            if isinstance(prev, str) and prev.startswith("https://"):
+                images.append([prev])
+            btn = video.get("button") or {}
+            add_link(btn.get("label"), btn.get("linkUri"))
+    return {"alt": str(meta.get("ALT_TEXT") or "").strip(),
+            "images": images[:FLEX_MAX_IMAGES], "links": links}
 
 
 def b64e(b):
@@ -423,6 +462,8 @@ class LineClient:
                 msg["sticker_id"] = stkid
         if msg["ctype"] == CTYPE_FLEX and isinstance(meta, dict):
             msg["flex"] = parse_flex(meta)
+        if msg["ctype"] == CTYPE_RICH and isinstance(meta, dict):
+            msg["rich"] = parse_rich(meta)
         if m.get(20):
             try:
                 msg["text"] = self.decrypt(m)
@@ -463,26 +504,38 @@ class LineClient:
         p = self.path.parent / "stickers" / f"{stkid}.png"
         return p if p.exists() and p.stat().st_size > 0 else None
 
-    def fetch_image(self, url, max_px):
-        """Flex 内の画像を取得し、max_px 以内に縮小した PNG バイト列を返す。
-
-        Tk 標準の PhotoImage は JPEG を読めないので、Pillow で PNG に変換する。
-        元データは ~/.pyline/images に URL のハッシュ名でキャッシュする。
-        """
+    def _download(self, url):
         if not isinstance(url, str) or not url.startswith("https://"):
             raise ValueError("https 以外の画像 URL は取得しません")
+        with self._http().get(url, timeout=(10, 30), stream=True) as r:
+            r.raise_for_status()
+            buf = bytearray()
+            for chunk in r.iter_content(64 * 1024):
+                buf += chunk
+                if len(buf) > IMAGE_MAX_BYTES:
+                    raise ValueError(f"画像が大きすぎます (> {IMAGE_MAX_BYTES} bytes)")
+        return bytes(buf)
+
+    def fetch_image(self, url, max_px, fallbacks=()):
+        """画像を取得し、max_px 以内に縮小した PNG バイト列を返す（Flex・リッチメッセージ用）。
+
+        Tk 標準の PhotoImage は JPEG を読めないので、Pillow で PNG に変換する。
+        url で取れなければ fallbacks を順に試す。元データは ~/.pyline/images に
+        url（先頭の候補）のハッシュ名でキャッシュする。
+        """
         path = self.image_file(url)
         if path is not None:
             raw = path.read_bytes()
         else:
-            with self._http().get(url, timeout=(10, 30), stream=True) as r:
-                r.raise_for_status()
-                buf = bytearray()
-                for chunk in r.iter_content(64 * 1024):
-                    buf += chunk
-                    if len(buf) > IMAGE_MAX_BYTES:
-                        raise ValueError(f"画像が大きすぎます (> {IMAGE_MAX_BYTES} bytes)")
-            raw = bytes(buf)
+            raw, last = None, None
+            for u in (url, *fallbacks):
+                try:
+                    raw = self._download(u)
+                    break
+                except Exception as e:
+                    last = e
+            if raw is None:
+                raise last
             # 関連付けアプリで開けるよう、実際の形式の拡張子を付けて保存する
             with Image.open(io.BytesIO(raw)) as probe:
                 ext = IMAGE_EXT.get(probe.format or "", "img")
