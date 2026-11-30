@@ -57,6 +57,7 @@ STICKER_URL = ("https://stickershop.line-scdn.net/stickershop/v1/sticker/"
 CTYPE_FLEX = 22
 IMAGE_MAX_BYTES = 5 * 1024 * 1024    # Flex 内の画像の取得上限
 FLEX_MAX_IMAGES = 6                  # 1 メッセージあたりに取得する画像の上限
+IMAGE_EXT = {"JPEG": "jpg", "PNG": "png", "GIF": "gif", "WEBP": "webp", "BMP": "bmp"}
 
 OP_SEND_MESSAGE = 25
 OP_RECEIVE_MESSAGE = 26
@@ -446,6 +447,22 @@ class LineClient:
         path.write_bytes(r.content)
         return r.content
 
+    def _image_stem(self, url):
+        return self.path.parent / "images" / hashlib.sha256(url.encode()).hexdigest()
+
+    def image_file(self, url):
+        """Flex 画像のキャッシュ済み原寸ファイル（拡張子付き）。なければ None。"""
+        stem = self._image_stem(url)
+        for p in sorted(stem.parent.glob(stem.name + ".*")):
+            if p.stat().st_size > 0:
+                return p
+        return None
+
+    def sticker_file(self, stkid):
+        """スタンプのキャッシュ済み原寸ファイル。なければ None。"""
+        p = self.path.parent / "stickers" / f"{stkid}.png"
+        return p if p.exists() and p.stat().st_size > 0 else None
+
     def fetch_image(self, url, max_px):
         """Flex 内の画像を取得し、max_px 以内に縮小した PNG バイト列を返す。
 
@@ -454,8 +471,8 @@ class LineClient:
         """
         if not isinstance(url, str) or not url.startswith("https://"):
             raise ValueError("https 以外の画像 URL は取得しません")
-        path = self.path.parent / "images" / hashlib.sha256(url.encode()).hexdigest()
-        if path.exists() and path.stat().st_size > 0:
+        path = self.image_file(url)
+        if path is not None:
             raw = path.read_bytes()
         else:
             with self._http().get(url, timeout=(10, 30), stream=True) as r:
@@ -466,6 +483,10 @@ class LineClient:
                     if len(buf) > IMAGE_MAX_BYTES:
                         raise ValueError(f"画像が大きすぎます (> {IMAGE_MAX_BYTES} bytes)")
             raw = bytes(buf)
+            # 関連付けアプリで開けるよう、実際の形式の拡張子を付けて保存する
+            with Image.open(io.BytesIO(raw)) as probe:
+                ext = IMAGE_EXT.get(probe.format or "", "img")
+            path = self._image_stem(url).with_suffix("." + ext)
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(raw)
         with Image.open(io.BytesIO(raw)) as im:

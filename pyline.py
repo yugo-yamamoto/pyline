@@ -13,7 +13,9 @@
 セッション（トークン・証明書・E2EE 鍵）は ~/.pyline/session.json に保存される。
 """
 import json
+import os
 import queue
+import subprocess
 import sys
 import threading
 import time
@@ -520,6 +522,10 @@ class App:
         t = self.msg_text
         t.configure(state="normal")
         t.delete("1.0", "end")
+        # 前回の描画で作った画像クリック用タグ（とバインド）を捨てる
+        old = [tag for tag in t.tag_names() if tag.startswith("img")]
+        if old:
+            t.tag_delete(*old)
         msgs = sorted(self.messages.get(self.current, {}).values(),
                       key=lambda m: m["time"])
         unknown = set()
@@ -539,12 +545,9 @@ class App:
                 continue
             img = self.sticker_image(m.get("sticker_id"))
             if img is not None:
-                # 画像は吹き出しの背景なしで、左右寄せだけ合わせる
-                tag = "sticker_me" if mine else "sticker_other"
-                start = t.index("end-1c")
-                t.image_create("end", image=img)
-                t.insert("end", "\n")
-                t.tag_add(tag, start, "end-1c")
+                sid = m["sticker_id"]
+                self._insert_image(t, img, mine,
+                                   lambda sid=sid: self.client.sticker_file(sid))
             else:
                 t.insert("end", f" {LineClient.display_text(m)} \n",
                          "me" if mine else "other")
@@ -555,8 +558,7 @@ class App:
     def _render_flex(self, t, flex, mine):
         """Flex メッセージ: 代替テキスト → 文字と画像を出現順に縦に並べる。"""
         bubble = "me" if mine else "other"
-        img_tag = "sticker_me" if mine else "sticker_other"
-        texts = [f"【{flex['alt']}】"] if flex.get("alt") else []
+        texts =[f"【{flex['alt']}】"] if flex.get("alt") else []
 
         def flush():
             if texts:
@@ -572,13 +574,42 @@ class App:
                 texts.append("[画像]")        # 取得中・取得失敗
                 continue
             flush()
-            start = t.index("end-1c")
-            t.image_create("end", image=img)
-            t.insert("end", "\n")
-            t.tag_add(img_tag, start, "end-1c")
+            self._insert_image(t, img, mine,
+                               lambda url=value: self.client.image_file(url))
         if not texts and not flex.get("items"):
             texts.append("[Flexメッセージ]")
         flush()
+
+    def _insert_image(self, t, img, mine, file_fn):
+        """画像を 1 行に置く（吹き出しの背景なし・左右寄せのみ）。
+
+        クリックで原寸画像を関連付けアプリで開く。file_fn は原寸ファイルの
+        Path（なければ None）を返す関数。
+        """
+        self._img_seq = getattr(self, "_img_seq", 0) + 1
+        click_tag = f"img{self._img_seq}"
+        start = t.index("end-1c")
+        t.image_create("end", image=img)
+        t.tag_add(click_tag, start, "end-1c")
+        t.insert("end", "\n")
+        t.tag_add("sticker_me" if mine else "sticker_other", start, "end-1c")
+        t.tag_bind(click_tag, "<Button-1>", lambda e: self.open_image(file_fn()))
+        t.tag_bind(click_tag, "<Enter>", lambda e: t.configure(cursor="hand2"))
+        t.tag_bind(click_tag, "<Leave>", lambda e: t.configure(cursor=""))
+
+    def open_image(self, path):
+        """原寸画像を OS の関連付けアプリ（Windows ならフォト等）で開く。"""
+        if path is None or not Path(path).exists():
+            self.log("原寸画像のファイルが見つかりません")
+            return
+        try:
+            if sys.platform == "win32":
+                os.startfile(str(path))          # noqa: S606  関連付けアプリで開く
+            else:
+                subprocess.Popen(["xdg-open", str(path)])
+            self.log(f"画像を開きました: {Path(path).name}")
+        except Exception as e:
+            self.log(f"画像を開けません: {e}")
 
     # ------------------------------------------------------------------ 画像（スタンプ・Flex）
     def sticker_image(self, stkid):
