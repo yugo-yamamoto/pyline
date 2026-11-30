@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+# セッション（トークン・E2EE 秘密鍵）は絶対にコミットしない
+session.json
+*.tmp
+.pyline/

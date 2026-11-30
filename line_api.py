@@ -1,0 +1,560 @@
+"""LINE（DESKTOPWIN 副端末として振る舞う）の最小クライアント。
+
+できること: QR ログイン / 友だち・グループ一覧 / 直近メッセージ取得 /
+テキスト送信（必要に応じて E2EE=レターシーリング）/ sync による受信ポーリング。
+
+プロトコルの調査結果は taka-4602/LINE-Windows-Android-App を参考にしている。
+非公式クライアントなので利用は自己責任。
+"""
+import base64
+import hashlib
+import json
+import os
+import struct
+import threading
+import time
+from pathlib import Path
+from urllib.parse import quote
+
+import requests
+from cryptography.hazmat.primitives import padding as sym_padding
+from cryptography.hazmat.primitives.asymmetric.x25519 import (
+    X25519PrivateKey, X25519PublicKey)
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.serialization import (
+    Encoding, NoEncryption, PrivateFormat, PublicFormat)
+
+from thrift_compact import LineError, T, as_bytes, pack, unpack, unpack_struct
+
+APP_TYPE = "DESKTOPWIN"
+APP_VER = "26.6.0.4004"
+SYS_VER = "10.0.26200-11NT"
+X_LINE_APP = f"{APP_TYPE}\t{APP_VER}\tWINDOWS\t{SYS_VER}"
+USER_AGENT = f"DESKTOP:WINDOWS:{SYS_VER}({APP_VER})"
+
+HOST_GW = "https://legy-jp.line-apps.com"      # Talk / ポーリング
+HOST_AUTH = "https://legy.line-apps.com"       # ログイン系
+EP_TALK = "/S4"
+EP_POLL = "/P4"
+EP_SQ = "/acct/lgn/sq/v1"
+EP_SQ_LP = "/acct/lp/lgn/sq/v1"
+EP_REFRESH = "/ACCT/authfactor/token/refresh/v1"
+
+ERR_INVALID_LENGTH = 6
+ERR_E2EE_RETRY_ENCRYPT = 82
+ERR_OLD_GROUP_KEY = 99
+
+OP_SEND_MESSAGE = 25
+OP_RECEIVE_MESSAGE = 26
+
+CONTENT_LABELS = {1: "[画像]", 2: "[動画]", 3: "[音声]", 6: "[通話]",
+                  7: "[スタンプ]", 13: "[連絡先]", 14: "[ファイル]",
+                  15: "[位置情報]", 22: "[Flexメッセージ]"}
+
+_DEFAULT = object()
+
+
+class TransportError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------------------
+# 暗号ユーティリティ
+# ---------------------------------------------------------------------------
+def sha256(*parts):
+    h = hashlib.sha256()
+    for p in parts:
+        h.update(p)
+    return h.digest()
+
+
+def xor_half(b):
+    n = len(b) // 2
+    return bytes(x ^ y for x, y in zip(b[:n], b[n:]))
+
+
+def i32be(n):
+    return struct.pack(">I", n & 0xFFFFFFFF)
+
+
+def x25519_shared(priv, pub):
+    return X25519PrivateKey.from_private_bytes(priv).exchange(
+        X25519PublicKey.from_public_bytes(pub))
+
+
+def aes_cbc_decrypt(key, iv, data):
+    d = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
+    return d.update(data) + d.finalize()
+
+
+def pkcs7_unpad(data):
+    u = sym_padding.PKCS7(128).unpadder()
+    return u.update(data) + u.finalize()
+
+
+def b64e(b):
+    return base64.b64encode(b).decode()
+
+
+def b64d(s):
+    return base64.b64decode(s)
+
+
+# ---------------------------------------------------------------------------
+class LineClient:
+    def __init__(self, session_path: Path, log=print):
+        self.path = Path(session_path)
+        self.log = log
+        self.data = {}
+        if self.path.exists():
+            try:
+                self.data = json.loads(self.path.read_text())
+            except Exception as e:  # 壊れていたら作り直す
+                self.log(f"セッションファイルを読めません: {e}")
+        self.mid = self.data.get("mid", "")
+        self.my_name = ""
+        self._tls = threading.local()
+        self._lock = threading.Lock()
+        self._req_seq = 0
+        self.revision = 0
+        self.global_rev = 0
+        self.individual_rev = 0
+        self._negotiate_cache = {}
+        self._peer_pub_cache = {}          # keyId -> pub
+        self._group_key_cache = {}         # (groupMid, keyId|None) -> (keyId, priv)
+
+    # -- 保存 -------------------------------------------------------------
+    @property
+    def token(self):
+        return self.data.get("token")
+
+    def save(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.data, ensure_ascii=False, indent=1))
+        os.chmod(tmp, 0o600)
+        tmp.replace(self.path)
+
+    def has_token(self):
+        return bool(self.token)
+
+    # -- HTTP -------------------------------------------------------------
+    def _http(self):
+        s = getattr(self._tls, "s", None)
+        if s is None:
+            s = self._tls.s = requests.Session()
+        return s
+
+    def _post(self, url, method, fields, token=_DEFAULT, extra=None, timeout=30):
+        if token is _DEFAULT:
+            token = self.token
+        headers = {
+            "Content-Type": "application/x-thrift; protocol=TCOMPACT",
+            "Accept-Encoding": "gzip, deflate",
+            "User-Agent": USER_AGENT,
+            "X-Line-Application": X_LINE_APP,
+            "x-lal": "ja_JP", "x-lap": "5", "x-lpv": "1", "x-lhm": "POST",
+        }
+        if token:
+            headers["X-Line-Access"] = token
+        if extra:
+            headers.update(extra)
+        r = self._http().post(url, data=pack(method, fields), headers=headers,
+                              timeout=(15, timeout))
+        nxt = r.headers.get("x-line-next-access")
+        if nxt and token == self.token and nxt != self.token:
+            self.data["token"] = nxt
+            self.save()
+            self.log("アクセストークンが更新されました")
+        if r.status_code != 200:
+            lcr = r.headers.get("x-lcr")
+            raise TransportError(
+                f"{method}: HTTP {r.status_code}"
+                + (f" (x-lcr={lcr})" if lcr else "")
+                + f" {r.content[:200]!r}")
+        if not r.content:
+            return None
+        try:
+            return unpack(r.content)
+        except LineError as e:
+            raise LineError(e.code, f"{e.message} (from {method})") from None
+
+    def talk(self, method, fields=()):
+        return self._post(HOST_GW + EP_TALK, method, list(fields))
+
+    def _sq(self, path, method, fields, token=None, extra=None, timeout=30):
+        return self._post(HOST_AUTH + path, method, fields, token=token,
+                          extra=extra, timeout=timeout)
+
+    # -- ログイン -----------------------------------------------------------
+    def login_qr(self, on_qr, on_pin, on_status):
+        """QR ログイン。スマホでの操作が終わるまでブロックする。"""
+        sqr = self._sq(EP_SQ, "createSession", [])[1]
+        qr = self._sq(EP_SQ, "createQrCodeForSecure", [T.struct(1, [T.str(1, sqr)])])
+        url, nonce = qr[1], qr[4]
+        tmp_key = X25519PrivateKey.generate()
+        pub = tmp_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        url += f"?secret={quote(b64e(pub), safe='')}&e2eeVersion=1"
+        on_qr(url)
+
+        # スマホが QR を読むまでロングポール
+        self._sq(EP_SQ_LP, "checkQrCodeVerified", [T.struct(1, [T.str(1, sqr)])],
+                 token=sqr, extra={"x-lst": "150000"}, timeout=180)
+        on_status("QR を読み取りました。確認中…")
+
+        try:
+            self._sq(EP_SQ, "verifyCertificate", [T.struct(1, [
+                T.str(1, sqr), T.str(2, self.data.get("certificate"))])])
+        except LineError:
+            pin = self._sq(EP_SQ, "createPinCode", [T.struct(1, [T.str(1, sqr)])])[1]
+            on_pin(pin)
+            self._sq(EP_SQ_LP, "checkPinCodeVerified",
+                     [T.struct(1, [T.str(1, sqr)])],
+                     token=sqr, extra={"x-lst": "150000"}, timeout=180)
+            on_status("PIN が確認されました。ログイン処理中…")
+
+        e = self._sq(EP_SQ, "qrCodeLoginV2ForSecure", [T.struct(1, [
+            T.str(1, sqr), T.str(2, SYS_VER), T.str(3, APP_TYPE),
+            T.bool(4, True), T.str(5, nonce)])])
+        t3 = e[3]
+        self.data.update(certificate=e.get(1), token=t3[1],
+                         refresh_token=t3.get(2), mid=e.get(4))
+        self.mid = e.get(4) or self.mid
+
+        meta = e.get(10) or {}
+        if meta.get("publicKey") and meta.get("encryptedKeyChain"):
+            priv_raw = tmp_key.private_bytes(Encoding.Raw, PrivateFormat.Raw,
+                                             NoEncryption())
+            self._store_keychain(priv_raw, meta)
+        else:
+            self.log("E2EE 鍵が返されませんでした（暗号化チャットは使えません）")
+        self.save()
+
+    def _store_keychain(self, tmp_priv, meta):
+        shared = x25519_shared(tmp_priv, b64d(meta["publicKey"]))
+        key = sha256(shared, b"Key")
+        iv = xor_half(sha256(shared, b"IV"))
+        plain = aes_cbc_decrypt(key, iv, b64d(meta["encryptedKeyChain"]))
+        entry = unpack_struct(plain)[1][0]
+        key_id = entry.get(2) or int(meta.get("keyId") or 0)
+        self.data["e2ee"] = {"keyId": key_id,
+                             "priv": b64e(as_bytes(entry[5])),
+                             "pub": b64e(as_bytes(entry[4]))}
+        self.log(f"E2EE 鍵を保存しました (keyId={key_id})")
+
+    def verify(self):
+        p = self.talk("getProfile")
+        self.mid = p[1]
+        self.my_name = p.get(20) or self.mid
+        if self.data.get("mid") != self.mid:
+            self.data["mid"] = self.mid
+            self.save()
+        return self.my_name
+
+    def refresh_access_token(self):
+        rt = self.data.get("refresh_token")
+        if not rt:
+            return False
+        for fields in ([T.struct(1, [T.str(1, rt)])], [T.str(1, rt)]):
+            try:
+                res = self._post(HOST_GW + EP_REFRESH, "refreshAccessToken",
+                                 fields, token=None)
+            except (LineError, TransportError) as e:
+                self.log(f"トークン更新失敗: {e}")
+                continue
+            if isinstance(res, dict) and res.get(1):
+                self.data["token"] = res[1]
+                if res.get(5):
+                    self.data["refresh_token"] = res[5]
+                self.save()
+                return True
+        return False
+
+    def logout_local(self):
+        """トークンだけ消す（証明書と E2EE 鍵は PIN なし再ログインのため残す）。"""
+        self.data.pop("token", None)
+        self.data.pop("refresh_token", None)
+        self.save()
+
+    # -- 友だち・グループ ------------------------------------------------------
+    def _batched(self, mids, call, size=100):
+        out = {}
+        while True:
+            try:
+                for i in range(0, len(mids), size):
+                    out.update(call(mids[i:i + size]))
+                return out
+            except LineError as e:
+                if e.code != ERR_INVALID_LENGTH or size <= 10:
+                    raise
+                size //= 2
+
+    def get_contact_names(self, mids):
+        mids = [m for m in dict.fromkeys(mids) if isinstance(m, str) and len(m) == 33]
+        if not mids:
+            return {}
+
+        def call(batch):
+            res = self.talk("getContactsV2", [T.struct(1, [T.str_list(1, batch)])])
+            names = {}
+            for mid, entry in ((res or {}).get(1) or {}).items():
+                c = entry.get(3) or {}
+                names[mid] = c.get(27) or c.get(22) or mid
+            return names
+        return self._batched(mids, call)
+
+    def get_friends(self):
+        ids = self.talk("getAllContactIds") or []
+        return self.get_contact_names(ids)
+
+    def get_groups(self):
+        res = self.talk("getAllChatMids", [T.struct(1, [T.bool(1, True), T.bool(2, False)])])
+        mids = [m for m in (res or {}).get(1) or [] if isinstance(m, str) and len(m) == 33]
+        if not mids:
+            return {}
+
+        def call(batch):
+            r = self.talk("getChats", [T.struct(1, [T.str_list(1, batch), T.bool(2, False)])])
+            return {c[2]: c.get(6) or c[2] for c in (r or {}).get(1) or []}
+        return self._batched(mids, call)
+
+    def get_message_boxes(self):
+        """トークごとの {mid: (最終更新ミリ秒, 未読数)}。1 回の呼び出しで取れる。"""
+        out = {}
+        min_chat = None
+        for _ in range(20):                # 念のためのページ上限
+            r = self.talk("getMessageBoxes", [T.struct(2, [
+                T.str(1, min_chat), T.i32(4, 100), T.bool(5, True),
+                T.i32(6, 0), T.bool(7, False)])]) or {}
+            boxes = [b for b in r.get(1) or [] if isinstance(b, dict) and b.get(1)]
+            for b in boxes:
+                out[b[1]] = ((b.get(4) or {}).get(1) or 0, b.get(6) or 0)
+            if not r.get(2) or not boxes or boxes[-1][1] == min_chat:
+                return out
+            min_chat = boxes[-1][1]
+        return out
+
+    # -- メッセージ ----------------------------------------------------------
+    def chat_of(self, msg):
+        """メッセージが属するトーク（1:1 なら相手の MID）。"""
+        if msg["to_type"] == 0:
+            return msg["to"] if msg["from"] == self.mid else msg["from"]
+        return msg["to"]
+
+    def parse_message(self, m):
+        msg = {
+            "id": m.get(4), "from": m.get(1, ""), "to": m.get(2, ""),
+            "to_type": m.get(3, 0), "time": m.get(5) or int(time.time() * 1000),
+            "ctype": m.get(15, 0), "text": m.get(10),
+        }
+        if m.get(20):
+            try:
+                msg["text"] = self.decrypt(m)
+            except Exception as e:
+                self.log(f"復号失敗 id={msg['id']}: {e}")
+                msg["text"] = None
+                msg["decrypt_error"] = True
+        return msg
+
+    @staticmethod
+    def display_text(msg):
+        if msg["ctype"] in CONTENT_LABELS:
+            return CONTENT_LABELS[msg["ctype"]]
+        if msg.get("decrypt_error"):
+            return "[暗号化メッセージ: 復号できませんでした]"
+        if msg["ctype"] != 0:
+            return f"[未対応のメッセージ type={msg['ctype']}]"
+        return msg["text"] or ""
+
+    def recent_messages(self, chat_mid, count=50):
+        lst = self.talk("getRecentMessagesV2", [T.str(2, chat_mid), T.i32(3, count)]) or []
+        msgs = [self.parse_message(m) for m in lst if isinstance(m, dict)]
+        return sorted(msgs, key=lambda x: x["time"])
+
+    def _next_seq(self):
+        with self._lock:
+            self._req_seq += 1
+            return self._req_seq
+
+    def _send_fields(self, to, text, sealed):
+        msg = [T.str(2, to), T.i64(5, 0), T.i64(6, 0), T.bool(14, False),
+               T.i32(15, 0), T.byte(19, 0)]
+        meta = {}
+        if sealed is None:
+            msg.append(T.str(10, text))
+        else:
+            chunks, spec = sealed
+            meta = {"e2eeVersion": str(spec), "contentType": "0", "e2eeMark": "2"}
+            msg.append(T.bin_list(20, chunks))
+        msg.append(T.str_map(18, meta))
+        return [T.i32(1, self._next_seq()), T.struct(2, msg)]
+
+    def send_text(self, to, text):
+        try:
+            res = self.talk("sendMessage", self._send_fields(to, text, None))
+        except LineError as e:
+            if e.code != ERR_E2EE_RETRY_ENCRYPT:
+                raise
+            self.log("レターシーリング有効のトーク → E2EE で再送信します")
+            try:
+                res = self.talk("sendMessage",
+                                self._send_fields(to, text, self.encrypt_text(to, text)))
+            except LineError as e2:
+                if e2.code != ERR_OLD_GROUP_KEY:
+                    raise
+                self.log("グループ鍵が古いので取り直して再送信します")
+                res = self.talk("sendMessage", self._send_fields(
+                    to, text, self.encrypt_text(to, text, refresh_group=True)))
+        msg = {"id": None, "from": self.mid, "to": to,
+               "to_type": 0 if to.startswith("u") else 2,
+               "time": int(time.time() * 1000), "ctype": 0}
+        if isinstance(res, dict):
+            msg.update(id=res.get(4), time=res.get(5) or msg["time"],
+                       to_type=res.get(3, msg["to_type"]))
+        msg["text"] = text
+        return msg
+
+    # -- E2EE ---------------------------------------------------------------
+    def _self_key(self, key_id=None):
+        k = self.data.get("e2ee")
+        if not k:
+            raise RuntimeError("E2EE 鍵がありません。QR ログインし直してください。")
+        if key_id is not None and k["keyId"] != key_id:
+            raise RuntimeError(f"自分の E2EE 鍵 keyId={key_id} を持っていません"
+                               f"（手元は {k['keyId']}）")
+        return k["keyId"], b64d(k["priv"]), b64d(k["pub"])
+
+    def _negotiate(self, peer):
+        if peer not in self._negotiate_cache:
+            self._negotiate_cache[peer] = self.talk(
+                "negotiateE2EEPublicKey", [T.str(2, peer)])
+        return self._negotiate_cache[peer]
+
+    def _peer_pub(self, peer, key_id):
+        if key_id in self._peer_pub_cache:
+            return self._peer_pub_cache[key_id]
+        pk = self._negotiate(peer).get(2) or {}
+        if pk.get(2) == key_id:
+            pub = as_bytes(pk[4])
+        else:  # 鍵がローテーション済み → keyId 指定で取得
+            res = self.talk("getE2EEPublicKey",
+                            [T.str(2, peer), T.i32(3, 1), T.i32(4, key_id)])
+            pub = as_bytes(res[4])
+        self._peer_pub_cache[key_id] = pub
+        return pub
+
+    def _group_key(self, group, key_id=None, refresh=False):
+        """グループ共有鍵 (keyId, 秘密鍵)。"""
+        ck = (group, key_id)
+        if not refresh and ck in self._group_key_cache:
+            return self._group_key_cache[ck]
+        res = None
+        if key_id is not None:
+            try:
+                res = self.talk("getE2EEGroupSharedKey",
+                                [T.i32(2, 2), T.str(3, group), T.i32(4, key_id)])
+            except LineError as e:
+                self.log(f"getE2EEGroupSharedKey 失敗、最新鍵で試します: {e}")
+        if res is None:
+            res = self.talk("getLastE2EEGroupSharedKey", [T.i32(2, 2), T.str(3, group)])
+        gkid = res.get(2, 0)
+        _, my_priv, _ = self._self_key(res.get(6))
+        creator_pub = self._peer_pub(res[3], res.get(4, 0))
+        shared = x25519_shared(my_priv, creator_pub)
+        dec = aes_cbc_decrypt(sha256(shared, b"Key"),
+                              xor_half(sha256(shared, b"IV")), as_bytes(res[7]))
+        try:
+            priv = pkcs7_unpad(dec)
+        except ValueError:
+            priv = dec
+        entry = (gkid, priv)
+        self._group_key_cache[ck] = entry
+        self._group_key_cache[(group, gkid)] = entry
+        if key_id is None or refresh:
+            self._group_key_cache[(group, None)] = entry
+        return entry
+
+    def encrypt_text(self, to, text, refresh_group=False):
+        my_kid, my_priv, my_pub = self._self_key()
+        if to[:1] in ("c", "r"):
+            r_kid, priv = self._group_key(to, None, refresh=refresh_group)
+            r_pub, spec = my_pub, 2
+        else:
+            n = self._negotiate(to)
+            spec = n.get(3, 2)
+            if spec == -1:
+                raise RuntimeError("相手が E2EE に対応していません")
+            r_kid, r_pub, priv = n[2][2], as_bytes(n[2][4]), my_priv
+        shared = x25519_shared(priv, r_pub)
+        salt, nonce = os.urandom(16), os.urandom(16)
+        aad = (to.encode() + self.mid.encode() + i32be(my_kid) + i32be(r_kid)
+               + i32be(spec) + i32be(0))
+        payload = json.dumps({"text": text}, ensure_ascii=False,
+                             separators=(",", ":")).encode()
+        enc = AESGCM(sha256(shared, salt, b"Key")).encrypt(nonce, payload, aad)
+        return [salt, enc, nonce, i32be(my_kid), i32be(r_kid)], spec
+
+    def decrypt(self, m):
+        chunks = [as_bytes(c) for c in m[20]]
+        salt, enc, nonce = chunks[0], chunks[1], chunks[2]
+        s_kid = int.from_bytes(chunks[3], "big")
+        r_kid = int.from_bytes(chunks[4], "big")
+        frm, to = m.get(1, ""), m.get(2, "")
+        if to[:1] in ("c", "r"):
+            _, priv = self._group_key(to, r_kid)
+            peer_pub = (self._self_key(s_kid)[2] if frm == self.mid
+                        else self._peer_pub(frm, s_kid))
+        else:
+            if frm == self.mid:
+                my_kid, peer_kid, peer = s_kid, r_kid, to
+            else:
+                my_kid, peer_kid, peer = r_kid, s_kid, frm
+            priv = self._self_key(my_kid)[1]
+            peer_pub = self._peer_pub(peer, peer_kid)
+        meta = m.get(18) or {}
+        spec = int(meta.get("e2eeVersion") or 2)
+        shared = x25519_shared(priv, peer_pub)
+        aad = (to.encode() + frm.encode() + i32be(s_kid) + i32be(r_kid)
+               + i32be(spec) + i32be(m.get(15, 0)))
+        if spec == 2:
+            plain = AESGCM(sha256(shared, salt, b"Key")).decrypt(nonce, enc, aad)
+        else:
+            plain = pkcs7_unpad(aes_cbc_decrypt(
+                sha256(shared, salt, b"Key"),
+                xor_half(sha256(shared, salt, b"IV")), enc))
+        return json.loads(plain.decode("utf-8")).get("text")
+
+    # -- 受信ポーリング ----------------------------------------------------------
+    def seed_revision(self):
+        self.revision = int(self.talk("getLastOpRevision") or 0)
+        self.log(f"revision {self.revision} から受信を開始")
+
+    def sync(self, count=100):
+        """1 回分の sync。新着オペレーションのリストを返す。"""
+        res = self._post(HOST_GW + EP_POLL, "sync", [T.struct(1, [
+            T.i64(1, self.revision), T.i32(2, count),
+            T.i64(3, self.global_rev), T.i64(4, self.individual_rev)])],
+            extra={"x-las": "F", "x-lam": "w"}, timeout=60)
+        ops = []
+        if isinstance(res, list):
+            ops = res
+        elif isinstance(res, dict) and isinstance(res.get(1), dict):
+            ops = res[1].get(1) or []
+        out = []
+        for op in ops:
+            if not isinstance(op, dict):
+                continue
+            t = op.get(3, 0)
+            if t != -1 and op.get(1):
+                self.revision = max(self.revision, op[1])
+            if t == 0:
+                for fid, attr in ((10, "individual_rev"), (11, "global_rev")):
+                    p = op.get(fid)
+                    if isinstance(p, str) and "\x1e" in p:
+                        try:
+                            setattr(self, attr, int(p.split("\x1e")[0]))
+                        except ValueError:
+                            pass
+            out.append(op)
+        return out

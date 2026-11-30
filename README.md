@@ -1,0 +1,37 @@
+# PyLine
+
+Python + tkinter で作った最小の LINE クライアント（テキストのみ）。
+[taka-4602/LINE-Windows-Android-App](https://github.com/taka-4602/LINE-Windows-Android-App) の
+プロトコル調査結果（DESKTOPWIN 副端末としてログイン）を参考にしています。
+
+**非公式クライアントです。LINE の利用規約上の扱いも含め自己責任で使ってください。**
+ポーリング間隔を短くしすぎるとアカウント制限のリスクがあります（既定 5 秒）。
+
+## 起動
+
+```bash
+./run.sh            # WSL から（Windows 側の uv で起動。日本語表示のため推奨）
+uv run pyline.py    # Windows のターミナルから直接
+```
+
+WSL 内の uv で起動した Python の Tk は Xft 非対応で、日本語が `\uXXXX` と表示されてしまいます。
+
+## できること
+- QR ログイン（初回は PIN 入力、2 回目以降は証明書で PIN なし）
+- 友だち・グループ一覧、直近 50 件の履歴表示
+- テキスト送受信（レターシーリング = E2EE v2 / グループ E2EE 対応）
+- 受信は `sync` を 5 秒ごとにポーリング
+- 画面下部のイベントログ（「ログをコピー」で AI に渡せる）
+
+画像・スタンプ等は `[画像]` `[スタンプ]` のようなラベル表示のみです。
+
+## ファイル
+| ファイル | 内容 |
+|---|---|
+| `pyline.py` | tkinter GUI（エントリポイント） |
+| `line_api.py` | ログイン / 送受信 / E2EE / ポーリング |
+| `thrift_compact.py` | Thrift TCompact のエンコード・デコード |
+
+セッション（アクセストークン・証明書・E2EE 秘密鍵）は `~/.pyline/session.json`
+（Windows で起動した場合は `C:\Users\<ユーザー名>\.pyline\session.json`）に保存されます。
+秘密鍵を含むので共有しないでください。

@@ -1,0 +1,572 @@
+# /// script
+# requires-python = ">=3.10"
+# dependencies = [
+#   "requests",
+#   "cryptography",
+#   "qrcode",
+# ]
+# ///
+"""PyLine — Python + tkinter の最小 LINE クライアント（テキストのみ）。
+
+実行:  uv run pyline.py
+セッション（トークン・証明書・E2EE 鍵）は ~/.pyline/session.json に保存される。
+"""
+import queue
+import sys
+import threading
+import time
+import tkinter as tk
+import traceback
+from datetime import datetime
+from pathlib import Path
+from tkinter import font as tkfont
+from tkinter import messagebox, ttk
+
+import qrcode
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from line_api import (LineClient, OP_RECEIVE_MESSAGE, OP_SEND_MESSAGE,  # noqa: E402
+                      TransportError)
+from thrift_compact import LineError  # noqa: E402
+
+SESSION_PATH = Path.home() / ".pyline" / "session.json"
+POLL_INTERVAL = 5          # 秒。短くしすぎるとアカウント制限のリスクがある
+JP_FONTS = ["Yu Gothic UI", "游ゴシック", "Yu Gothic", "Meiryo", "メイリオ",
+            "BIZ UDGothic", "Noto Sans CJK JP", "Noto Sans JP", "IPAexGothic",
+            "TakaoPGothic"]
+
+
+class App:
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        root.title("PyLine")
+        root.geometry("900x680")
+        root.minsize(640, 480)
+        self._setup_font()
+
+        self.q = queue.Queue()
+        self.client = LineClient(SESSION_PATH, log=self.log)
+        self.names = {}            # mid -> 表示名
+        self.chats = []            # [(mid, name, kind)] 表示順
+        self.visible = []          # Listbox の行に対応する mid
+        self.messages = {}         # chat mid -> {msg id: msg}
+        self.loaded = set()        # 履歴取得済みのトーク
+        self.unread = set()
+        self.last_time = {}        # chat mid -> 最終更新ミリ秒
+        self.current = None
+        self.polling = False
+        self.name_lookup_pending = set()
+
+        self._build_log_area()
+        self.login_frame = self._build_login()
+        self.main_frame = self._build_main()
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+        root.after(100, self._drain)
+        if self.font_warning:
+            self.log(self.font_warning)
+        self.start()
+
+    # ------------------------------------------------------------------ 共通
+    def _setup_font(self):
+        fams = set(tkfont.families(self.root))
+        fam = next((f for f in JP_FONTS if f in fams), None)
+        self.font_family = fam or "TkDefaultFont"
+        self.font_warning = None
+        if fams <= {"fixed"}:
+            self.font_warning = ("この Tk は日本語フォントを使えません（Xft 非対応）。"
+                                 "WSL では ./run.sh で Windows 側から起動してください")
+        for name in ("TkDefaultFont", "TkTextFont", "TkFixedFont", "TkMenuFont",
+                     "TkHeadingFont"):
+            try:
+                f = tkfont.nametofont(name)
+                if fam:
+                    f.configure(family=fam)
+                f.configure(size=10)
+            except tk.TclError:
+                pass
+
+    def ui(self, fn, *a):
+        """ワーカースレッドから UI スレッドへ処理を渡す。"""
+        self.q.put((fn, a))
+
+    def _drain(self):
+        try:
+            while True:
+                fn, a = self.q.get_nowait()
+                try:
+                    fn(*a)
+                except Exception:
+                    self._append_log(traceback.format_exc())
+        except queue.Empty:
+            pass
+        self.root.after(100, self._drain)
+
+    def bg(self, fn, on_ok=None, on_err=None):
+        def run():
+            try:
+                r = fn()
+            except Exception as e:
+                self.log(f"エラー: {type(e).__name__}: {e}")
+                if on_err:
+                    self.ui(on_err, e)
+                return
+            if on_ok:
+                self.ui(on_ok, r)
+        threading.Thread(target=run, daemon=True).start()
+
+    def log(self, msg):
+        line = f"{datetime.now():%H:%M:%S} {msg}"
+        print(line, file=sys.stderr)
+        self.ui(self._append_log, line)
+
+    # ------------------------------------------------------------------ ログ欄
+    def _build_log_area(self):
+        f = ttk.LabelFrame(self.root, text="イベントログ")
+        f.pack(side="bottom", fill="x", padx=6, pady=(0, 6))
+        bar = ttk.Frame(f)
+        bar.pack(fill="x")
+        ttk.Button(bar, text="ログをコピー", command=self.copy_log).pack(side="left", padx=2, pady=2)
+        ttk.Button(bar, text="クリア",
+                   command=lambda: self._log_set("")).pack(side="left", padx=2)
+        self.log_text = tk.Text(f, height=6, wrap="word", state="disabled",
+                                font=(self.font_family, 9), bg="#f6f6f6")
+        self.log_text.pack(fill="x", padx=2, pady=2)
+
+    def _append_log(self, line):
+        self.log_text.configure(state="normal")
+        self.log_text.insert("end", line.rstrip() + "\n")
+        self.log_text.see("end")
+        self.log_text.configure(state="disabled")
+
+    def _log_set(self, s):
+        self.log_text.configure(state="normal")
+        self.log_text.delete("1.0", "end")
+        self.log_text.insert("end", s)
+        self.log_text.configure(state="disabled")
+
+    def copy_log(self):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(self.log_text.get("1.0", "end"))
+        self.log("ログをクリップボードにコピーしました")
+
+    # ------------------------------------------------------------------ ログイン画面
+    def _build_login(self):
+        f = ttk.Frame(self.root, padding=16)
+        ttk.Label(f, text="スマホの LINE で QR コードを読み取ってください",
+                  font=(self.font_family, 13)).pack(pady=(0, 8))
+        self.qr_canvas = tk.Canvas(f, width=300, height=300, bg="white",
+                                   highlightthickness=1, highlightbackground="#ccc")
+        self.qr_canvas.pack()
+        self.pin_label = ttk.Label(f, text="", font=(self.font_family, 28, "bold"),
+                                   foreground="#06c755")
+        self.pin_label.pack(pady=8)
+        self.login_status = ttk.Label(f, text="", wraplength=500)
+        self.login_status.pack()
+        self.retry_btn = ttk.Button(f, text="QR を作り直す", command=self.start_qr_login)
+        return f
+
+    def show_login(self):
+        self.main_frame.pack_forget()
+        self.login_frame.pack(fill="both", expand=True)
+
+    def draw_qr(self, url):
+        qr = qrcode.QRCode(border=2)
+        qr.add_data(url)
+        qr.make(fit=True)
+        mat = qr.get_matrix()
+        c = self.qr_canvas
+        c.delete("all")
+        cell = 300 // len(mat)
+        off = (300 - cell * len(mat)) // 2
+        for y, row in enumerate(mat):
+            for x, v in enumerate(row):
+                if v:
+                    c.create_rectangle(off + x * cell, off + y * cell,
+                                       off + (x + 1) * cell, off + (y + 1) * cell,
+                                       fill="black", outline="")
+
+    def start_qr_login(self):
+        self.show_login()
+        self.retry_btn.pack_forget()
+        self.pin_label.configure(text="")
+        self.qr_canvas.delete("all")
+        self.login_status.configure(text="QR コードを準備中…")
+
+        def on_qr(url):
+            self.log("QR コードを表示しました。スマホで読み取ってください")
+            self.ui(self.draw_qr, url)
+            self.ui(self.login_status.configure,
+                    {"text": "LINE アプリ → ホーム → 右上の QR リーダーで読み取り（約2分で失効）"})
+
+        def on_pin(pin):
+            self.ui(self.pin_label.configure, {"text": f"PIN: {pin}"})
+            self.ui(self.login_status.configure,
+                    {"text": "スマホに表示された入力欄にこの PIN を入力してください"})
+
+        def on_status(s):
+            self.ui(self.login_status.configure, {"text": s})
+
+        def work():
+            self.client.login_qr(on_qr, on_pin, on_status)
+            return self.client.verify()
+
+        def err(e):
+            self.login_status.configure(text=f"ログインできませんでした: {e}")
+            self.retry_btn.pack(pady=8)
+
+        self.bg(work, self.on_logged_in, err)
+
+    # ------------------------------------------------------------------ 起動
+    def start(self):
+        if not self.client.has_token():
+            self.start_qr_login()
+            return
+        self.log("保存済みトークンでログインを試みます")
+
+        def work():
+            try:
+                return self.client.verify()
+            except LineError as e:
+                if not e.session_dead:
+                    raise
+                self.log("セッション切れ → トークン更新を試みます")
+                if self.client.refresh_access_token():
+                    return self.client.verify()
+                raise
+
+        def err(e):
+            if isinstance(e, LineError):
+                self.log("保存済みセッションは使えません。QR ログインします")
+                self.client.logout_local()
+                self.start_qr_login()
+            else:   # 通信エラー等ではトークンを消さない
+                self.show_login()
+                self.login_status.configure(text=f"接続できませんでした: {e}")
+                self.retry_btn.configure(text="再試行", command=self.retry_start)
+                self.retry_btn.pack(pady=8)
+
+        self.bg(work, self.on_logged_in, err)
+
+    def retry_start(self):
+        self.retry_btn.configure(text="QR を作り直す", command=self.start_qr_login)
+        self.retry_btn.pack_forget()
+        self.start()
+
+    def on_logged_in(self, name):
+        self.log(f"ログインしました: {name}")
+        self.login_frame.pack_forget()
+        self.main_frame.pack(fill="both", expand=True)
+        self.me_label.configure(text=f"ログイン中: {name}")
+        self.reload_chats()
+        self.start_polling()
+
+    # ------------------------------------------------------------------ メイン画面
+    def _build_main(self):
+        f = ttk.Frame(self.root)
+        top = ttk.Frame(f, padding=(6, 4))
+        top.pack(fill="x")
+        self.me_label = ttk.Label(top, text="")
+        self.me_label.pack(side="left")
+        ttk.Button(top, text="ログアウト", command=self.logout).pack(side="right")
+        ttk.Button(top, text="一覧を更新", command=self.reload_chats).pack(side="right", padx=4)
+        self.poll_label = ttk.Label(top, text="", foreground="#888")
+        self.poll_label.pack(side="right", padx=8)
+
+        pane = ttk.PanedWindow(f, orient="horizontal")
+        pane.pack(fill="both", expand=True, padx=6, pady=4)
+
+        left = ttk.Frame(pane)
+        self.filter_var = tk.StringVar()
+        self.filter_var.trace_add("write", lambda *_: self.render_chat_list())
+        ttk.Entry(left, textvariable=self.filter_var).pack(fill="x", pady=(0, 4))
+        lf = ttk.Frame(left)
+        lf.pack(fill="both", expand=True)
+        self.chat_list = tk.Listbox(lf, activestyle="none", exportselection=False,
+                                    font=(self.font_family, 10))
+        sb = ttk.Scrollbar(lf, command=self.chat_list.yview)
+        self.chat_list.configure(yscrollcommand=sb.set)
+        self.chat_list.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.chat_list.bind("<<ListboxSelect>>", self.on_select_chat)
+        pane.add(left, weight=1)
+
+        right = ttk.Frame(pane)
+        self.chat_title = ttk.Label(right, text="トークを選択してください",
+                                    font=(self.font_family, 12, "bold"))
+        self.chat_title.pack(fill="x", pady=(0, 4))
+        mf = ttk.Frame(right)
+        mf.pack(fill="both", expand=True)
+        self.msg_text = tk.Text(mf, wrap="word", state="disabled",
+                                font=(self.font_family, 10), padx=8, pady=6,
+                                bg="#8cabd8")
+        msb = ttk.Scrollbar(mf, command=self.msg_text.yview)
+        self.msg_text.configure(yscrollcommand=msb.set)
+        self.msg_text.pack(side="left", fill="both", expand=True)
+        msb.pack(side="right", fill="y")
+        t = self.msg_text
+        t.tag_configure("meta", foreground="#2b3a55", font=(self.font_family, 8))
+        t.tag_configure("me_meta", foreground="#2b3a55", font=(self.font_family, 8),
+                        justify="right")
+        t.tag_configure("other", background="white", lmargin1=4, lmargin2=4,
+                        rmargin=120, spacing3=8)
+        t.tag_configure("me", background="#a5e87a", justify="right",
+                        lmargin1=120, lmargin2=120, rmargin=4, spacing3=8)
+
+        inp = ttk.Frame(right)
+        inp.pack(fill="x", pady=(4, 0))
+        self.input = tk.Text(inp, height=3, wrap="word", font=(self.font_family, 10))
+        self.input.pack(side="left", fill="x", expand=True)
+        self.input.bind("<Return>", self._on_enter)
+        self.send_btn = ttk.Button(inp, text="送信\n(Enter)", command=self.send)
+        self.send_btn.pack(side="right", fill="y", padx=(4, 0))
+        ttk.Label(right, text="Shift+Enter で改行", foreground="#888").pack(anchor="e")
+        pane.add(right, weight=3)
+        return f
+
+    def reload_chats(self):
+        self.log("友だち・グループ一覧を取得中…")
+
+        def work():
+            groups = self.client.get_groups()
+            friends = self.client.get_friends()
+            try:
+                boxes = self.client.get_message_boxes()
+            except Exception as e:
+                self.log(f"トークの更新日時を取得できません: {e}")
+                boxes = {}
+            unknown = [m for m in boxes if m not in groups and m not in friends
+                       and m[:1] == "u"]
+            others = self.client.get_contact_names(unknown) if unknown else {}
+            return groups, friends, boxes, others
+
+        def ok(r):
+            groups, friends, boxes, others = r
+            self.names.update(groups)
+            self.names.update(friends)
+            self.names.update(others)
+            for mid, (t, unread) in boxes.items():
+                self.last_time[mid] = max(self.last_time.get(mid, 0), t)
+                if unread and mid != self.current:
+                    self.unread.add(mid)
+            # 更新日時の新しい順 → 履歴のないトークは名前順（グループ → 友だち）
+            all_mids = list(dict.fromkeys(
+                list(boxes) + sorted(groups, key=lambda m: groups[m])
+                + sorted(friends, key=lambda m: friends[m])))
+            all_mids.sort(key=lambda m: -self.last_time.get(m, 0))  # 安定ソート
+            self.chats = []
+            for mid in all_mids:
+                kind = "group" if mid[:1] in ("c", "r") else "friend"
+                self.chats.append((mid, self.names.get(mid, mid), kind))
+            self.log(f"グループ {len(groups)} 件 / 友だち {len(friends)} 件 / "
+                     f"更新日時あり {len(boxes)} 件")
+            self.render_chat_list()
+        self.bg(work, ok)
+
+    def render_chat_list(self):
+        flt = self.filter_var.get().strip().lower()
+        self.chat_list.delete(0, "end")
+        self.visible = []
+        for mid, name, kind in self.chats:
+            if flt and flt not in name.lower():
+                continue
+            mark = "● " if mid in self.unread else "   "
+            prefix = "[G] " if kind == "group" else ""
+            self.chat_list.insert("end", f"{mark}{prefix}{name}")
+            self.visible.append(mid)
+            if mid == self.current:
+                self.chat_list.selection_set("end")
+
+    def bump_chat(self, mid):
+        """新着のあったトークを一覧の先頭へ。"""
+        entry = next((c for c in self.chats if c[0] == mid), None)
+        if entry is None:
+            kind = "group" if mid[:1] in ("c", "r") else "friend"
+            entry = (mid, self.names.get(mid, mid), kind)
+        else:
+            self.chats.remove(entry)
+        self.chats.insert(0, entry)
+        self.render_chat_list()
+
+    def on_select_chat(self, _evt=None):
+        sel = self.chat_list.curselection()
+        if not sel:
+            return
+        mid = self.visible[sel[0]]
+        self.current = mid
+        self.unread.discard(mid)
+        self.chat_title.configure(text=self.names.get(mid, mid))
+        self.render_messages()
+        self.render_chat_list()
+        if mid not in self.loaded:
+            self.load_history(mid)
+
+    def load_history(self, mid):
+        self.log(f"履歴取得: {self.names.get(mid, mid)}")
+
+        def ok(msgs):
+            self.loaded.add(mid)
+            for m in msgs:
+                self.add_message(m, render=False)
+            if mid == self.current:
+                self.render_messages()
+        self.bg(lambda: self.client.recent_messages(mid, 50), ok)
+
+    def add_message(self, msg, render=True):
+        chat = self.client.chat_of(msg)
+        box = self.messages.setdefault(chat, {})
+        key = msg["id"] or f"local-{time.time_ns()}"
+        if msg["id"] and msg["id"] in box:
+            return chat, False
+        box[key] = msg
+        self.last_time[chat] = max(self.last_time.get(chat, 0), msg["time"])
+        if render and chat == self.current:
+            self.render_messages()
+        return chat, True
+
+    def render_messages(self):
+        t = self.msg_text
+        t.configure(state="normal")
+        t.delete("1.0", "end")
+        msgs = sorted(self.messages.get(self.current, {}).values(),
+                      key=lambda m: m["time"])
+        unknown = set()
+        for m in msgs:
+            mine = m["from"] == self.client.mid
+            ts = datetime.fromtimestamp(m["time"] / 1000).strftime("%m/%d %H:%M")
+            if mine:
+                t.insert("end", f"{ts}\n", "me_meta")
+            else:
+                name = self.names.get(m["from"])
+                if name is None:
+                    unknown.add(m["from"])
+                    name = m["from"][:8] + "…"
+                t.insert("end", f"{name}  {ts}\n", "meta")
+            t.insert("end", f" {LineClient.display_text(m)} \n", "me" if mine else "other")
+        t.configure(state="disabled")
+        t.see("end")
+        self.lookup_names(unknown)
+
+    def lookup_names(self, mids):
+        mids = {m for m in mids if m} - self.name_lookup_pending
+        if not mids:
+            return
+        self.name_lookup_pending |= mids
+
+        def ok(names):
+            self.names.update(names)
+            if names:
+                self.render_messages()
+        self.bg(lambda: self.client.get_contact_names(list(mids)), ok)
+
+    # ------------------------------------------------------------------ 送信
+    def _on_enter(self, evt):
+        if evt.state & 0x0001:     # Shift+Enter は改行
+            return None
+        self.send()
+        return "break"
+
+    def send(self):
+        if not self.current:
+            return
+        text = self.input.get("1.0", "end").rstrip("\n")
+        if not text.strip():
+            return
+        to = self.current
+        self.send_btn.configure(state="disabled")
+
+        def ok(msg):
+            self.send_btn.configure(state="normal")
+            self.input.delete("1.0", "end")
+            self.add_message(msg)
+            self.bump_chat(to)
+            self.log(f"送信しました → {self.names.get(to, to)}")
+
+        def err(e):
+            self.send_btn.configure(state="normal")
+            messagebox.showerror("送信失敗", str(e))
+        self.bg(lambda: self.client.send_text(to, text), ok, err)
+
+    # ------------------------------------------------------------------ 受信
+    def start_polling(self):
+        if self.polling:
+            return
+        self.polling = True
+        self.poll_gen = getattr(self, "poll_gen", 0) + 1
+        threading.Thread(target=self._poll_loop, args=(self.poll_gen,),
+                         daemon=True).start()
+
+    def _poll_loop(self, gen):
+        c = self.client
+        alive = lambda: self.polling and self.poll_gen == gen  # noqa: E731
+        while alive():
+            try:
+                c.seed_revision()
+                break
+            except Exception as e:
+                self.log(f"revision 取得失敗: {e}")
+                time.sleep(15)
+        fails = 0
+        while alive():
+            try:
+                ops = c.sync()
+                fails = 0
+                self.ui(self.poll_label.configure,
+                        {"text": f"受信確認 {datetime.now():%H:%M:%S}"})
+                for op in ops:
+                    if op.get(3) in (OP_SEND_MESSAGE, OP_RECEIVE_MESSAGE) \
+                            and isinstance(op.get(20), dict):
+                        msg = c.parse_message(op[20])
+                        self.ui(self.on_incoming, msg)
+            except LineError as e:
+                if e.session_dead and not c.refresh_access_token():
+                    self.log("セッションが切れました。再ログインしてください")
+                    self.polling = False
+                    self.ui(self.start_qr_login)
+                    return
+                fails += 1
+                self.log(f"受信エラー: {e}")
+            except (TransportError, Exception) as e:
+                fails += 1
+                self.log(f"受信エラー: {type(e).__name__}: {e}")
+            time.sleep(POLL_INTERVAL if fails == 0 else min(60, POLL_INTERVAL * 2 ** fails))
+
+    def on_incoming(self, msg):
+        chat, new = self.add_message(msg)
+        if not new:
+            return
+        if msg["from"] != self.client.mid:
+            sender = self.names.get(msg["from"], msg["from"][:8])
+            self.log(f"受信: {self.names.get(chat, chat[:8])} / {sender}: "
+                     f"{LineClient.display_text(msg)[:40]}")
+            if chat != self.current:
+                self.unread.add(chat)
+            if msg["from"] not in self.names:
+                self.lookup_names({msg["from"]})
+        if chat not in self.names:
+            self.lookup_names({chat})
+        self.bump_chat(chat)
+
+    # ------------------------------------------------------------------ 終了
+    def logout(self):
+        if not messagebox.askyesno("ログアウト", "このPCのトークンを削除してログイン画面に戻りますか？"):
+            return
+        self.polling = False
+        self.client.logout_local()
+        self.messages.clear()
+        self.loaded.clear()
+        self.current = None
+        self.start_qr_login()
+
+    def on_close(self):
+        self.polling = False
+        self.root.destroy()
+
+
+def main():
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
