@@ -457,19 +457,46 @@ class App:
             self.render_chat_list()
         self.bg(work, ok)
 
+    def _chat_row_text(self, mid, name, kind):
+        mark = "● " if mid in self.unread else "   "
+        prefix = "[G] " if kind == "group" else ""
+        return f"{mark}{prefix}{name}"
+
     def render_chat_list(self):
+        """一覧を作り直す。スクロール位置と選択・キーボードの現在位置は保つ。"""
+        lb = self.chat_list
         flt = self.filter_var.get().strip().lower()
-        self.chat_list.delete(0, "end")
+        top = lb.yview()[0]
+        lb.delete(0, "end")
         self.visible = []
+        cur = None
         for mid, name, kind in self.chats:
             if flt and flt not in name.lower():
                 continue
-            mark = "● " if mid in self.unread else "   "
-            prefix = "[G] " if kind == "group" else ""
-            self.chat_list.insert("end", f"{mark}{prefix}{name}")
+            lb.insert("end", self._chat_row_text(mid, name, kind))
             self.visible.append(mid)
             if mid == self.current:
-                self.chat_list.selection_set("end")
+                cur = len(self.visible) - 1
+        lb.yview_moveto(top)
+        if cur is not None:
+            lb.selection_set(cur)
+            lb.activate(cur)   # ↑↓キーの起点。作り直すと 0 に戻るので明示する
+
+    def _refresh_chat_row(self, mid):
+        """1 行だけ書き換える（未読マークの更新用）。一覧全体は作り直さない。"""
+        if mid not in self.visible:
+            return
+        i = self.visible.index(mid)
+        entry = next((c for c in self.chats if c[0] == mid), None)
+        if entry is None:
+            return
+        lb = self.chat_list
+        selected = i in lb.curselection()
+        lb.delete(i)
+        lb.insert(i, self._chat_row_text(*entry))
+        if selected:
+            lb.selection_set(i)
+        lb.activate(i)
 
     def bump_chat(self, mid):
         """新着のあったトークを一覧の先頭へ。"""
@@ -491,7 +518,7 @@ class App:
         self.unread.discard(mid)
         self.chat_title.configure(text=self.names.get(mid, mid))
         self.render_messages()
-        self.render_chat_list()
+        self._refresh_chat_row(mid)   # 作り直すと↑↓の位置が先頭に戻るので 1 行だけ更新
         if mid not in self.loaded:
             self.load_history(mid)
 
