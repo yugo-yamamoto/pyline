@@ -30,8 +30,8 @@ from tkinter import messagebox, ttk
 import qrcode
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from line_api import (LineClient, OP_RECEIVE_MESSAGE, OP_SEND_MESSAGE,  # noqa: E402
-                      TransportError)
+from line_api import (LineClient, OP_NOTIFIED_READ_MESSAGE,  # noqa: E402
+                      OP_RECEIVE_MESSAGE, OP_SEND_MESSAGE, TransportError)
 from thrift_compact import LineError  # noqa: E402
 
 SESSION_PATH = Path.home() / ".pyline" / "session.json"
@@ -79,6 +79,7 @@ class App:
         self.loaded = set()        # 履歴取得済みのトーク
         self.unread = set()
         self.last_time = {}        # chat mid -> 最終更新ミリ秒
+        self.read_marks = {}       # chat mid -> {読んだ人の mid: 既読位置のメッセージ ID}
         self.current = None
         self.polling = False
         self.name_lookup_pending = set()
@@ -592,6 +593,55 @@ class App:
         self._refresh_chat_row(mid)   # 作り直すと↑↓の位置が先頭に戻るので 1 行だけ更新
         if mid not in self.loaded:
             self.load_history(mid)
+        self.load_read_marks(mid)
+
+    # ------------------------------------------------------------------ 相手の既読
+    def load_read_marks(self, mid):
+        """開いたトークで、相手がどこまで読んだかを取得する（読み取りのみ）。"""
+        self.bg(lambda: self.client.get_read_marks([mid]),
+                lambda r: [self.merge_read_marks(c, m) for c, m in r.items()])
+
+    def merge_read_marks(self, chat, marks):
+        """既読位置を取り込む。後戻りはさせない（大きい方を残す）。"""
+        cur = self.read_marks.setdefault(chat, {})
+        changed = False
+        for reader, mark in marks.items():
+            if reader == self.client.mid or not isinstance(mark, int):
+                continue
+            if mark > cur.get(reader, -1):
+                cur[reader] = mark
+                changed = True
+        if changed and chat == self.current:
+            self.render_messages()
+
+    def on_read_op(self, op):
+        """受信中に届いた「相手が既読にした」通知（op type 55）。"""
+        reader, chat = op.get(11), op.get(10)
+        if not isinstance(reader, str) or reader == self.client.mid:
+            return
+        if not isinstance(chat, str) or chat == self.client.mid:
+            chat = reader                 # 1:1 では自分宛てで届くので、読んだ人がトーク
+        p3 = op.get(12)
+        if isinstance(p3, str) and p3.isdigit():
+            mark = int(p3)
+        else:                             # 位置が無いときは手元の最新メッセージまで
+            ids = [int(m["id"]) for m in self.messages.get(chat, {}).values()
+                   if str(m.get("id") or "").isdigit()]
+            if not ids:
+                return
+            mark = max(ids)
+        self.merge_read_marks(chat, {reader: mark})
+
+    def read_label(self, m):
+        """自分のメッセージの既読表示（1:1 は「既読」、グループは「既読 N」）。"""
+        mid = str(m.get("id") or "")
+        if not mid.isdigit():
+            return ""
+        n = sum(1 for v in self.read_marks.get(self.client.chat_of(m), {}).values()
+                if v >= int(mid))
+        if n == 0:
+            return ""
+        return "既読" if m.get("to_type") == 0 else f"既読 {n}"
 
     def load_history(self, mid):
         self.log(f"履歴取得: {self.names.get(mid, mid)}")
@@ -631,7 +681,8 @@ class App:
             mine = m["from"] == self.client.mid
             ts = datetime.fromtimestamp(m["time"] / 1000).strftime("%m/%d %H:%M")
             if mine:
-                t.insert("end", f"{ts}\n", "me_meta")
+                read = self.read_label(m)
+                t.insert("end", f"{read + '  ' if read else ''}{ts}\n", "me_meta")
             else:
                 name = self.names.get(m["from"])
                 if name is None:
@@ -911,6 +962,8 @@ class App:
                             and isinstance(op.get(20), dict):
                         msg = c.parse_message(op[20])
                         self.ui(self.on_incoming, msg)
+                    elif op.get(3) == OP_NOTIFIED_READ_MESSAGE:
+                        self.ui(self.on_read_op, op)
             except LineError as e:
                 if e.session_dead and not c.refresh_access_token():
                     self.log("セッションが切れました。再ログインしてください")

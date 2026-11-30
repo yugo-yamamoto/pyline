@@ -66,6 +66,7 @@ IMAGE_MAX_BYTES = 5 * 1024 * 1024    # Flex 内の画像の取得上限
 FLEX_MAX_IMAGES = 6                  # 1 メッセージあたりに取得する画像の上限
 IMAGE_EXT = {"JPEG": "jpg", "PNG": "png", "GIF": "gif", "WEBP": "webp", "BMP": "bmp"}
 
+OP_NOTIFIED_READ_MESSAGE = 55       # 相手が既読にした（param1=チャット, param2=読んだ人, param3=メッセージID）
 OP_SEND_MESSAGE = 25
 OP_RECEIVE_MESSAGE = 26
 
@@ -465,6 +466,32 @@ class LineClient:
                 c = entry.get(3) or {}
                 names[mid] = c.get(27) or c.get(22) or mid
             return names
+        return self._batched(mids, call)
+
+    def get_read_marks(self, chat_mids):
+        """各トークで、誰がどのメッセージ ID まで読んだか {chat: {reader: int}}。
+
+        読み取り専用の API で、相手には何も伝わらない。自分の既読は含めない。
+        """
+        mids = [m for m in dict.fromkeys(chat_mids) if isinstance(m, str) and len(m) == 33]
+        if not mids:
+            return {}
+
+        def call(batch):
+            out = {}
+            for e in self.talk("getMessageReadRange", [T.str_list(2, batch)]) or []:
+                if not isinstance(e, dict) or not e.get(1):
+                    continue
+                marks = {}
+                for reader, ranges in (e.get(2) or {}).items():
+                    if reader == self.mid or not isinstance(ranges, list):
+                        continue
+                    ends = [r.get(2) for r in ranges
+                            if isinstance(r, dict) and isinstance(r.get(2), int)]
+                    if ends:
+                        marks[reader] = max(ends)
+                out[e[1]] = marks
+            return out
         return self._batched(mids, call)
 
     def get_friends(self):
