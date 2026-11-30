@@ -43,6 +43,10 @@ FONT_ROLES = {"body": (10, "normal"), "small": (8, "normal"), "log": (9, "normal
 POLL_INTERVAL = 5          # 秒。短くしすぎるとアカウント制限のリスクがある
 STICKER_MAX_PX = 140       # スタンプの最大表示サイズ（100% 基準）
 FLEX_IMAGE_MAX_PX = 240    # Flex 内の画像の最大表示サイズ（100% 基準）
+# フォーカスのある欄を示す枠（Text/Listbox は highlight*、ttk 部品は枠 Frame の背景色で表す）
+FOCUS_COLOR = "#1a73e8"
+UNFOCUS_COLOR = "#c8c8c8"
+FOCUS_PX = 3               # 枠の太さ（100% 基準）
 JP_FONTS = ["Yu Gothic UI", "游ゴシック", "Yu Gothic", "Meiryo", "メイリオ",
             "BIZ UDGothic", "Noto Sans CJK JP", "Noto Sans JP", "IPAexGothic",
             "TakaoPGothic"]
@@ -87,6 +91,27 @@ class App:
         self.start()
 
     # ------------------------------------------------------------------ 共通
+    def _focus_hl(self):
+        """tk.Text / tk.Listbox 用: フォーカス時は太い青枠、それ以外は薄い灰色の枠。"""
+        return {"highlightthickness": self.px(FOCUS_PX), "highlightcolor": FOCUS_COLOR,
+                "highlightbackground": UNFOCUS_COLOR}
+
+    def _focus_ring(self, parent, make):
+        """ttk 部品を枠用の Frame で包み、フォーカス中だけ枠を青くする。
+
+        Windows 標準の vista テーマは ttk 部品のフォーカス表示（点線）の色も太さも
+        変えられないため、外側の Frame の背景色で枠を描く。返り値の Frame を pack し、
+        中の部品は .inner で参照する。
+        """
+        ring = tk.Frame(parent, takefocus=0)
+        normal = ring.cget("bg")
+        w = make(ring)
+        w.pack(fill="both", expand=True, padx=self.px(FOCUS_PX), pady=self.px(FOCUS_PX))
+        w.bind("<FocusIn>", lambda e: ring.configure(bg=FOCUS_COLOR), add="+")
+        w.bind("<FocusOut>", lambda e: ring.configure(bg=normal), add="+")
+        ring.inner = w
+        return ring
+
     def px(self, n):
         """100% 基準のピクセル値を現在の拡大率に合わせる。"""
         return int(round(n * self.scale))
@@ -210,11 +235,13 @@ class App:
         f.pack(side="bottom", fill="x", padx=6, pady=(0, 6))
         bar = ttk.Frame(f)
         bar.pack(fill="x")
-        ttk.Button(bar, text="ログをコピー", command=self.copy_log).pack(side="left", padx=2, pady=2)
-        ttk.Button(bar, text="クリア",
-                   command=lambda: self._log_set("")).pack(side="left", padx=2)
+        self._focus_ring(bar, lambda p: ttk.Button(p, text="ログをコピー", command=self.copy_log)
+                         ).pack(side="left", padx=2, pady=2)
+        self._focus_ring(bar, lambda p: ttk.Button(p, text="クリア",
+                                                   command=lambda: self._log_set(""))
+                         ).pack(side="left", padx=2)
         self.log_text = tk.Text(f, height=6, wrap="word", state="disabled",
-                                font=self.fonts["log"], bg="#f6f6f6")
+                                font=self.fonts["log"], bg="#f6f6f6", **self._focus_hl())
         self.log_text.pack(fill="x", padx=2, pady=2)
 
     def _append_log(self, line):
@@ -247,7 +274,9 @@ class App:
         self.pin_label.pack(pady=8)
         self.login_status = ttk.Label(f, text="", wraplength=self.px(500))
         self.login_status.pack()
-        self.retry_btn = ttk.Button(f, text="QR を作り直す", command=self.start_qr_login)
+        self.retry_ring = self._focus_ring(
+            f, lambda p: ttk.Button(p, text="QR を作り直す", command=self.start_qr_login))
+        self.retry_btn = self.retry_ring.inner
         return f
 
     def show_login(self):
@@ -273,7 +302,7 @@ class App:
 
     def start_qr_login(self):
         self.show_login()
-        self.retry_btn.pack_forget()
+        self.retry_ring.pack_forget()
         self.pin_label.configure(text="")
         self.qr_canvas.delete("all")
         self.login_status.configure(text="QR コードを準備中…")
@@ -298,7 +327,7 @@ class App:
 
         def err(e):
             self.login_status.configure(text=f"ログインできませんでした: {e}")
-            self.retry_btn.pack(pady=8)
+            self.retry_ring.pack(pady=8)
 
         self.bg(work, self.on_logged_in, err)
 
@@ -329,13 +358,13 @@ class App:
                 self.show_login()
                 self.login_status.configure(text=f"接続できませんでした: {e}")
                 self.retry_btn.configure(text="再試行", command=self.retry_start)
-                self.retry_btn.pack(pady=8)
+                self.retry_ring.pack(pady=8)
 
         self.bg(work, self.on_logged_in, err)
 
     def retry_start(self):
         self.retry_btn.configure(text="QR を作り直す", command=self.start_qr_login)
-        self.retry_btn.pack_forget()
+        self.retry_ring.pack_forget()
         self.start()
 
     def on_logged_in(self, name):
@@ -353,14 +382,18 @@ class App:
         top.pack(fill="x")
         self.me_label = ttk.Label(top, text="")
         self.me_label.pack(side="left")
-        ttk.Button(top, text="ログアウト", command=self.logout).pack(side="right")
+        self._focus_ring(top, lambda p: ttk.Button(p, text="ログアウト", command=self.logout)
+                         ).pack(side="right")
         zf = ttk.Frame(top)
         zf.pack(side="right", padx=self.px(8))
-        ttk.Button(zf, text="A−", width=3, command=lambda: self.zoom(-1)).pack(side="left")
+        self._focus_ring(zf, lambda p: ttk.Button(p, text="A−", width=3,
+                                                  command=lambda: self.zoom(-1))).pack(side="left")
         self.size_label = ttk.Label(zf, text=f"{self.font_size}pt", width=5, anchor="center")
         self.size_label.pack(side="left")
-        ttk.Button(zf, text="A＋", width=3, command=lambda: self.zoom(+1)).pack(side="left")
-        ttk.Button(top, text="一覧を更新", command=self.reload_chats).pack(side="right", padx=4)
+        self._focus_ring(zf, lambda p: ttk.Button(p, text="A＋", width=3,
+                                                  command=lambda: self.zoom(+1))).pack(side="left")
+        self._focus_ring(top, lambda p: ttk.Button(p, text="一覧を更新", command=self.reload_chats)
+                         ).pack(side="right", padx=4)
         self.poll_label = ttk.Label(top, text="", foreground="#888")
         self.poll_label.pack(side="right", padx=8)
 
@@ -370,11 +403,12 @@ class App:
         left = ttk.Frame(pane)
         self.filter_var = tk.StringVar()
         self.filter_var.trace_add("write", lambda *_: self.render_chat_list())
-        ttk.Entry(left, textvariable=self.filter_var).pack(fill="x", pady=(0, 4))
+        self._focus_ring(left, lambda p: ttk.Entry(p, textvariable=self.filter_var)
+                         ).pack(fill="x", pady=(0, 4))
         lf = ttk.Frame(left)
         lf.pack(fill="both", expand=True)
         self.chat_list = tk.Listbox(lf, activestyle="none", exportselection=False,
-                                    font=self.fonts["body"])
+                                    font=self.fonts["body"], **self._focus_hl())
         sb = ttk.Scrollbar(lf, command=self.chat_list.yview)
         self.chat_list.configure(yscrollcommand=sb.set)
         self.chat_list.pack(side="left", fill="both", expand=True)
@@ -392,7 +426,7 @@ class App:
         mf = ttk.Frame(right)   # pack は入力欄の後（入力欄を優先して確保するため）
         self.msg_text = tk.Text(mf, wrap="word", state="disabled",
                                 font=self.fonts["body"], padx=self.px(8), pady=self.px(6),
-                                bg="#8cabd8")
+                                bg="#8cabd8", **self._focus_hl())
         msb = ttk.Scrollbar(mf, command=self.msg_text.yview)
         self.msg_text.configure(yscrollcommand=msb.set)
         self.msg_text.pack(side="left", fill="both", expand=True)
@@ -418,10 +452,12 @@ class App:
         inp = ttk.Frame(right)
         inp.pack(side="bottom", fill="x", pady=(self.px(4), 0))
         # Enter は Text 標準のまま改行（送信はしない）
-        self.input = tk.Text(inp, height=3, wrap="word", font=self.fonts["body"])
+        self.input = tk.Text(inp, height=3, wrap="word", font=self.fonts["body"],
+                             **self._focus_hl())
         self.input.pack(side="left", fill="x", expand=True)
-        self.send_btn = ttk.Button(inp, text="送信", command=self.send)
-        self.send_btn.pack(side="right", fill="y", padx=(self.px(4), 0))
+        send_ring = self._focus_ring(inp, lambda p: ttk.Button(p, text="送信", command=self.send))
+        send_ring.pack(side="right", fill="y", padx=(self.px(4), 0))
+        self.send_btn = send_ring.inner
         # ttk.Button は標準では Space でしか押せないので Enter でも押せるようにする
         for seq in ("<Return>", "<KP_Enter>"):
             self.send_btn.bind(seq, lambda e: (self.send_btn.invoke(), "break")[1])
