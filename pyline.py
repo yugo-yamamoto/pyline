@@ -40,8 +40,11 @@ class App:
     def __init__(self, root: tk.Tk):
         self.root = root
         root.title("PyLine")
-        root.geometry("900x680")
-        root.minsize(640, 480)
+        dpi = system_dpi(root)
+        root.tk.call("tk", "scaling", dpi / 72)   # ポイント指定のフォントを DPI に合わせる
+        self.scale = dpi / 96                     # 100% = 96dpi に対する倍率
+        root.geometry(f"{self.px(900)}x{self.px(680)}")
+        root.minsize(self.px(640), self.px(480))
         self._setup_font()
 
         self.q = queue.Queue()
@@ -67,6 +70,10 @@ class App:
         self.start()
 
     # ------------------------------------------------------------------ 共通
+    def px(self, n):
+        """100% 基準のピクセル値を現在の拡大率に合わせる。"""
+        return int(round(n * self.scale))
+
     def _setup_font(self):
         fams = set(tkfont.families(self.root))
         fam = next((f for f in JP_FONTS if f in fams), None)
@@ -154,13 +161,13 @@ class App:
         f = ttk.Frame(self.root, padding=16)
         ttk.Label(f, text="スマホの LINE で QR コードを読み取ってください",
                   font=(self.font_family, 13)).pack(pady=(0, 8))
-        self.qr_canvas = tk.Canvas(f, width=300, height=300, bg="white",
+        self.qr_canvas = tk.Canvas(f, width=self.px(300), height=self.px(300), bg="white",
                                    highlightthickness=1, highlightbackground="#ccc")
         self.qr_canvas.pack()
         self.pin_label = ttk.Label(f, text="", font=(self.font_family, 28, "bold"),
                                    foreground="#06c755")
         self.pin_label.pack(pady=8)
-        self.login_status = ttk.Label(f, text="", wraplength=500)
+        self.login_status = ttk.Label(f, text="", wraplength=self.px(500))
         self.login_status.pack()
         self.retry_btn = ttk.Button(f, text="QR を作り直す", command=self.start_qr_login)
         return f
@@ -176,8 +183,9 @@ class App:
         mat = qr.get_matrix()
         c = self.qr_canvas
         c.delete("all")
-        cell = 300 // len(mat)
-        off = (300 - cell * len(mat)) // 2
+        size = self.px(300)
+        cell = size // len(mat)
+        off = (size - cell * len(mat)) // 2
         for y, row in enumerate(mat):
             for x, v in enumerate(row):
                 if v:
@@ -297,7 +305,7 @@ class App:
         mf = ttk.Frame(right)
         mf.pack(fill="both", expand=True)
         self.msg_text = tk.Text(mf, wrap="word", state="disabled",
-                                font=(self.font_family, 10), padx=8, pady=6,
+                                font=(self.font_family, 10), padx=self.px(8), pady=self.px(6),
                                 bg="#8cabd8")
         msb = ttk.Scrollbar(mf, command=self.msg_text.yview)
         self.msg_text.configure(yscrollcommand=msb.set)
@@ -307,10 +315,11 @@ class App:
         t.tag_configure("meta", foreground="#2b3a55", font=(self.font_family, 8))
         t.tag_configure("me_meta", foreground="#2b3a55", font=(self.font_family, 8),
                         justify="right")
-        t.tag_configure("other", background="white", lmargin1=4, lmargin2=4,
-                        rmargin=120, spacing3=8)
+        t.tag_configure("other", background="white", lmargin1=self.px(4), lmargin2=self.px(4),
+                        rmargin=self.px(120), spacing3=self.px(8))
         t.tag_configure("me", background="#a5e87a", justify="right",
-                        lmargin1=120, lmargin2=120, rmargin=4, spacing3=8)
+                        lmargin1=self.px(120), lmargin2=self.px(120),
+                        rmargin=self.px(4), spacing3=self.px(8))
 
         inp = ttk.Frame(right)
         inp.pack(fill="x", pady=(4, 0))
@@ -562,7 +571,35 @@ class App:
         self.root.destroy()
 
 
+def enable_dpi_awareness():
+    """Windows で高 DPI に対応させる（しないと OS が拡大して文字が滲む）。
+
+    Tk 8.6 はモニター間の DPI 変化を扱えないので、システム DPI 対応 (1) にする。
+    """
+    if sys.platform != "win32":
+        return
+    import ctypes
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)   # Windows 8.1+
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()     # Vista+
+        except Exception:
+            pass
+
+
+def system_dpi(root):
+    if sys.platform == "win32":
+        import ctypes
+        try:
+            return ctypes.windll.user32.GetDpiForSystem()  # Windows 10+
+        except Exception:
+            pass
+    return root.winfo_fpixels("1i")
+
+
 def main():
+    enable_dpi_awareness()
     root = tk.Tk()
     App(root)
     root.mainloop()
