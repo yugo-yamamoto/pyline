@@ -79,6 +79,7 @@ class App:
         self.login_frame = self._build_login()
         self.main_frame = self._build_main()
         self._bind_zoom_keys()
+        self._bind_tab_traversal(self.input, self.msg_text, self.log_text)
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         root.after(100, self._drain)
         if self.font_warning:
@@ -412,15 +413,18 @@ class App:
 
         # 下端から先に確保する。tkinter は後から pack した部品から縮めるので、
         # 入力欄を先に置けば、狭いときはメッセージ表示の方が縮む。
-        ttk.Label(right, text="Shift+Enter で改行", foreground="#888").pack(
-            side="bottom", anchor="e")
+        ttk.Label(right, text="Enter で改行 ／ Tab で送信ボタンへ → Enter か Space で送信",
+                  foreground="#888").pack(side="bottom", anchor="e")
         inp = ttk.Frame(right)
         inp.pack(side="bottom", fill="x", pady=(self.px(4), 0))
+        # Enter は Text 標準のまま改行（送信はしない）
         self.input = tk.Text(inp, height=3, wrap="word", font=self.fonts["body"])
         self.input.pack(side="left", fill="x", expand=True)
-        self.input.bind("<Return>", self._on_enter)
-        self.send_btn = ttk.Button(inp, text="送信\n(Enter)", command=self.send)
+        self.send_btn = ttk.Button(inp, text="送信", command=self.send)
         self.send_btn.pack(side="right", fill="y", padx=(self.px(4), 0))
+        # ttk.Button は標準では Space でしか押せないので Enter でも押せるようにする
+        for seq in ("<Return>", "<KP_Enter>"):
+            self.send_btn.bind(seq, lambda e: (self.send_btn.invoke(), "break")[1])
         mf.pack(fill="both", expand=True)
         pane.add(right, weight=3)
         return f
@@ -794,11 +798,22 @@ class App:
         self.bg(lambda: self.client.get_contact_names(list(mids)), ok)
 
     # ------------------------------------------------------------------ 送信
-    def _on_enter(self, evt):
-        if evt.state & 0x0001:     # Shift+Enter は改行
-            return None
-        self.send()
-        return "break"
+    def _bind_tab_traversal(self, *widgets):
+        """Text は標準で Tab をタブ文字として取り込むので、フォーカス移動に変える。"""
+        def nxt(e):
+            e.widget.tk_focusNext().focus_set()
+            return "break"
+
+        def prv(e):
+            e.widget.tk_focusPrev().focus_set()
+            return "break"
+        for w in widgets:
+            w.bind("<Tab>", nxt)
+            w.bind("<Shift-Tab>", prv)
+            try:
+                w.bind("<ISO_Left_Tab>", prv)     # X11 での Shift+Tab（Windows には無い）
+            except tk.TclError:
+                pass
 
     def send(self):
         if not self.current:
@@ -812,6 +827,7 @@ class App:
         def ok(msg):
             self.send_btn.configure(state="normal")
             self.input.delete("1.0", "end")
+            self.input.focus_set()        # 続けて入力できるよう入力欄へ戻す
             self.add_message(msg)
             self.bump_chat(to)
             self.log(f"送信しました → {self.names.get(to, to)}")
