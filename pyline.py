@@ -56,6 +56,13 @@ class App:
     def __init__(self, root: tk.Tk):
         self.root = root
         root.title("PyLine")
+        # ウィンドウ左上・タスクバーのアイコン（Windows は .ico をそのまま使える）
+        ico = Path(__file__).resolve().parent / "pyline.ico"
+        if sys.platform == "win32" and ico.exists():
+            try:
+                root.iconbitmap(default=str(ico))
+            except tk.TclError:
+                pass
         dpi = system_dpi(root)
         root.tk.call("tk", "scaling", dpi / 72)   # ポイント指定のフォントを DPI に合わせる
         self.scale = dpi / 96                     # 100% = 96dpi に対する倍率
