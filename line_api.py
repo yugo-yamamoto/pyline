@@ -11,6 +11,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import struct
 import threading
 import time
@@ -53,6 +54,11 @@ CTYPE_STICKER = 7
 # スタンプの静止画（参考リポジトリと同じ公開 CDN。認証不要）
 STICKER_URL = ("https://stickershop.line-scdn.net/stickershop/v1/sticker/"
                "{stkid}/android/sticker.png")
+
+# LINE 絵文字（sticon）の静止画
+STICON_URL = ("https://stickershop.line-scdn.net/sticonshop/v1/sticon/"
+              "{pid}/android/{sid}.png")
+_ID_RE = re.compile(r"[0-9A-Za-z_-]{1,64}")
 
 CTYPE_FLEX = 22
 CTYPE_RICH = 17                      # リッチメッセージ（画像＋タップ領域のリンク）
@@ -160,6 +166,56 @@ def parse_flex(meta):
     if n_img > FLEX_MAX_IMAGES:
         out.append(("text", f"（ほか画像 {n_img - FLEX_MAX_IMAGES} 枚）"))
     return {"alt": str(meta.get("ALT_TEXT") or "").strip(), "items": out}
+
+
+def _utf16_to_index(text, n):
+    """UTF-16 のコード単位数 n を Python の文字位置に変換する。"""
+    units = 0
+    for i, ch in enumerate(text):
+        if units >= n:
+            return i
+        units += 2 if ord(ch) > 0xFFFF else 1
+    return len(text)
+
+
+def parse_sticons(text, replace):
+    """REPLACE.sticon.resources から、本文中の LINE 絵文字の位置を取り出す。
+
+    戻り値: [(開始, 終了, productId, sticonId), ...]（Python の文字位置、開始順）
+    S/E が文字数か UTF-16 単位かは確定していないので、その範囲が "(" で始まり
+    ")" で終わる方を採用する。どちらも合わない絵文字は無視する（文字のまま表示）。
+    """
+    if isinstance(replace, str):
+        try:
+            replace = json.loads(replace)
+        except ValueError:
+            return []
+    if not isinstance(replace, dict):
+        return []
+    res = ((replace.get("sticon") or {}).get("resources")) or []
+    spans = []
+    for r in res if isinstance(res, list) else []:
+        if not isinstance(r, dict):
+            continue
+        pid, sid = str(r.get("productId") or ""), str(r.get("sticonId") or "")
+        try:
+            s, e = int(r.get("S", -1)), int(r.get("E", -1))
+        except (TypeError, ValueError):
+            continue
+        if not pid or not sid or s < 0 or e <= s:
+            continue
+        for a, b in ((s, e), (_utf16_to_index(text, s), _utf16_to_index(text, e))):
+            seg = text[a:b]
+            if seg.startswith("(") and seg.endswith(")"):
+                spans.append((a, b, pid, sid))
+                break
+    spans.sort()
+    out, last = [], 0
+    for sp in spans:               # 重なりは捨てる
+        if sp[0] >= last:
+            out.append(sp)
+            last = sp[1]
+    return out
 
 
 def parse_rich(meta):
@@ -464,14 +520,42 @@ class LineClient:
             msg["flex"] = parse_flex(meta)
         if msg["ctype"] == CTYPE_RICH and isinstance(meta, dict):
             msg["rich"] = parse_rich(meta)
+        replace = meta.get("REPLACE") if isinstance(meta, dict) else None
         if m.get(20):
             try:
-                msg["text"] = self.decrypt(m)
+                payload = self.decrypt_payload(m)
+                msg["text"] = payload.get("text")
+                replace = payload.get("REPLACE", replace)
             except Exception as e:
                 self.log(f"復号失敗 id={msg['id']}: {e}")
                 msg["text"] = None
                 msg["decrypt_error"] = True
+        if msg["ctype"] == 0 and msg.get("text") and replace:
+            spans = parse_sticons(msg["text"], replace)
+            if spans:
+                msg["sticons"] = spans
         return msg
+
+    def fetch_sticon(self, product_id, sticon_id, size_px):
+        """LINE 絵文字の静止画を size_px 四方に縮小した PNG を返す。
+
+        元画像は ~/.pyline/sticons にキャッシュする（動く絵文字も静止画の方を使う）。
+        """
+        if not (_ID_RE.fullmatch(product_id) and _ID_RE.fullmatch(sticon_id)):
+            raise ValueError(f"不正な絵文字 ID: {product_id}/{sticon_id}")
+        path = self.path.parent / "sticons" / f"{product_id}_{sticon_id}.png"
+        if path.exists() and path.stat().st_size > 0:
+            raw = path.read_bytes()
+        else:
+            raw = self._download(STICON_URL.format(pid=product_id, sid=sticon_id))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(raw)
+        with Image.open(io.BytesIO(raw)) as im:
+            im = im.convert("RGBA")
+            im.thumbnail((size_px, size_px), Image.LANCZOS)
+            out = io.BytesIO()
+            im.save(out, "PNG")
+        return out.getvalue()
 
     def fetch_sticker(self, stkid):
         """スタンプの静止画 PNG を返す。~/.pyline/stickers にキャッシュする。"""
@@ -689,6 +773,10 @@ class LineClient:
         return [salt, enc, nonce, i32be(my_kid), i32be(r_kid)], spec
 
     def decrypt(self, m):
+        return self.decrypt_payload(m).get("text")
+
+    def decrypt_payload(self, m):
+        """E2EE メッセージを復号した JSON（{"text": …, "REPLACE": …} など）を返す。"""
         chunks = [as_bytes(c) for c in m[20]]
         salt, enc, nonce = chunks[0], chunks[1], chunks[2]
         s_kid = int.from_bytes(chunks[3], "big")
@@ -716,7 +804,8 @@ class LineClient:
             plain = pkcs7_unpad(aes_cbc_decrypt(
                 sha256(shared, salt, b"Key"),
                 xor_half(sha256(shared, salt, b"IV")), enc))
-        return json.loads(plain.decode("utf-8")).get("text")
+        payload = json.loads(plain.decode("utf-8"))
+        return payload if isinstance(payload, dict) else {}
 
     # -- 受信ポーリング ----------------------------------------------------------
     def seed_revision(self):

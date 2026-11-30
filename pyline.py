@@ -139,6 +139,8 @@ class App:
             f.configure(size=self.font_size)
         if hasattr(self, "size_label"):
             self.size_label.configure(text=f"{self.font_size}pt")
+        if hasattr(self, "msg_text"):
+            self.render_messages()     # LINE 絵文字を新しい文字サイズで作り直す
 
     def zoom(self, delta):
         """delta=+1/-1 で拡大縮小、0 で既定サイズに戻す。"""
@@ -580,6 +582,9 @@ class App:
                 sid = m["sticker_id"]
                 self._insert_image(t, img, mine,
                                    lambda sid=sid: self.client.sticker_file(sid))
+            elif m.get("sticons") and not m.get("decrypt_error"):
+                self._insert_text_with_sticons(t, m["text"], m["sticons"],
+                                               "me" if mine else "other")
             else:
                 t.insert("end", f" {LineClient.display_text(m)} \n",
                          "me" if mine else "other")
@@ -681,6 +686,33 @@ class App:
             self.log(f"画像を開けません: {e}")
 
     # ------------------------------------------------------------------ 画像（スタンプ・Flex）
+    def _insert_text_with_sticons(self, t, text, spans, bubble):
+        """本文の "(よろしく)" 部分を LINE 絵文字の画像に差し替えて吹き出しに入れる。
+
+        画像が未取得・取得失敗の絵文字は元の文字のまま表示する。
+        """
+        t.insert("end", " ", bubble)
+        pos = 0
+        for start, end, pid, sid in spans:
+            if start > pos:
+                t.insert("end", text[pos:start], bubble)
+            img = self.sticon_image(pid, sid)
+            if img is None:
+                t.insert("end", text[start:end], bubble)
+            else:
+                idx = t.index("end-1c")
+                t.image_create("end", image=img, align="center")
+                t.tag_add(bubble, idx, "end-1c")   # 吹き出しの背景・寄せを画像にも
+            pos = end
+        t.insert("end", text[pos:] + " \n", bubble)
+
+    def sticon_image(self, pid, sid):
+        # 文字の行の高さに合わせる。文字サイズを変えると別のキーになり作り直される
+        size = max(8, self.fonts["body"].metrics("linespace"))
+        return self.remote_image(
+            f"sti:{pid}:{sid}:{size}",
+            lambda: self.client.fetch_sticon(pid, sid, size))
+
     def sticker_image(self, stkid):
         if not stkid:
             return None
