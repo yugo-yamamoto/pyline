@@ -11,6 +11,7 @@
 実行:  uv run pyline.py
 セッション（トークン・証明書・E2EE 鍵）は ~/.pyline/session.json に保存される。
 """
+import json
 import queue
 import sys
 import threading
@@ -30,6 +31,11 @@ from line_api import (LineClient, OP_RECEIVE_MESSAGE, OP_SEND_MESSAGE,  # noqa: 
 from thrift_compact import LineError  # noqa: E402
 
 SESSION_PATH = Path.home() / ".pyline" / "session.json"
+SETTINGS_PATH = Path.home() / ".pyline" / "settings.json"
+FONT_SIZE_DEFAULT, FONT_SIZE_MIN, FONT_SIZE_MAX = 10, 6, 32
+# 役割ごとの基準サイズ（本文 10pt のとき）。本文サイズに比例して拡縮する。
+FONT_ROLES = {"body": (10, "normal"), "small": (8, "normal"), "log": (9, "normal"),
+              "title": (12, "bold"), "heading": (13, "normal"), "pin": (28, "bold")}
 POLL_INTERVAL = 5          # 秒。短くしすぎるとアカウント制限のリスクがある
 JP_FONTS = ["Yu Gothic UI", "游ゴシック", "Yu Gothic", "Meiryo", "メイリオ",
             "BIZ UDGothic", "Noto Sans CJK JP", "Noto Sans JP", "IPAexGothic",
@@ -63,6 +69,7 @@ class App:
         self._build_log_area()
         self.login_frame = self._build_login()
         self.main_frame = self._build_main()
+        self._bind_zoom_keys()
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         root.after(100, self._drain)
         if self.font_warning:
@@ -82,15 +89,74 @@ class App:
         if fams <= {"fixed"}:
             self.font_warning = ("この Tk は日本語フォントを使えません（Xft 非対応）。"
                                  "WSL では ./run.sh で Windows 側から起動してください")
+        # ボタン・ラベル等の既定フォント（Tk の名前付きフォント）
+        self.tk_fonts = []
         for name in ("TkDefaultFont", "TkTextFont", "TkFixedFont", "TkMenuFont",
                      "TkHeadingFont"):
             try:
                 f = tkfont.nametofont(name)
                 if fam:
                     f.configure(family=fam)
-                f.configure(size=10)
+                self.tk_fonts.append(f)
             except tk.TclError:
                 pass
+        # 画面内で使うフォント。Font オブジェクトなのでサイズ変更が即座に全体へ反映される
+        self.fonts = {role: tkfont.Font(self.root, family=self.font_family,
+                                        weight=weight)
+                      for role, (_, weight) in FONT_ROLES.items()}
+        self.font_size = self._load_font_size()
+        self.apply_font_size()
+
+    # ------------------------------------------------------------------ 文字サイズ
+    def _load_font_size(self):
+        try:
+            v = int(json.loads(SETTINGS_PATH.read_text()).get("font_size"))
+            return max(FONT_SIZE_MIN, min(FONT_SIZE_MAX, v))
+        except Exception:
+            return FONT_SIZE_DEFAULT
+
+    def _save_settings(self):
+        try:
+            SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+            SETTINGS_PATH.write_text(json.dumps({"font_size": self.font_size}))
+        except Exception as e:
+            self.log(f"設定を保存できません: {e}")
+
+    def apply_font_size(self):
+        ratio = self.font_size / FONT_SIZE_DEFAULT
+        for role, (base, _) in FONT_ROLES.items():
+            self.fonts[role].configure(size=max(1, round(base * ratio)))
+        for f in self.tk_fonts:
+            f.configure(size=self.font_size)
+        if hasattr(self, "size_label"):
+            self.size_label.configure(text=f"{self.font_size}pt")
+
+    def zoom(self, delta):
+        """delta=+1/-1 で拡大縮小、0 で既定サイズに戻す。"""
+        new = FONT_SIZE_DEFAULT if delta == 0 else self.font_size + delta
+        new = max(FONT_SIZE_MIN, min(FONT_SIZE_MAX, new))
+        if new == self.font_size:
+            return "break"
+        self.font_size = new
+        self.apply_font_size()
+        self._save_settings()
+        self.log(f"文字サイズ: {new}pt")
+        return "break"
+
+    def _bind_zoom_keys(self):
+        r = self.root
+        # Ctrl + : US 配列は "=" キー、JIS 配列は ";" キーが "+" を兼ねる
+        for seq in ("<Control-plus>", "<Control-equal>", "<Control-semicolon>",
+                    "<Control-KP_Add>"):
+            r.bind_all(seq, lambda e: self.zoom(+1))
+        for seq in ("<Control-minus>", "<Control-KP_Subtract>"):
+            r.bind_all(seq, lambda e: self.zoom(-1))
+        for seq in ("<Control-0>", "<Control-KP_0>"):
+            r.bind_all(seq, lambda e: self.zoom(0))
+        r.bind_all("<Control-MouseWheel>",
+                   lambda e: self.zoom(+1 if e.delta > 0 else -1))
+        r.bind_all("<Control-Button-4>", lambda e: self.zoom(+1))   # X11 のホイール
+        r.bind_all("<Control-Button-5>", lambda e: self.zoom(-1))
 
     def ui(self, fn, *a):
         """ワーカースレッドから UI スレッドへ処理を渡す。"""
@@ -136,7 +202,7 @@ class App:
         ttk.Button(bar, text="クリア",
                    command=lambda: self._log_set("")).pack(side="left", padx=2)
         self.log_text = tk.Text(f, height=6, wrap="word", state="disabled",
-                                font=(self.font_family, 9), bg="#f6f6f6")
+                                font=self.fonts["log"], bg="#f6f6f6")
         self.log_text.pack(fill="x", padx=2, pady=2)
 
     def _append_log(self, line):
@@ -160,11 +226,11 @@ class App:
     def _build_login(self):
         f = ttk.Frame(self.root, padding=16)
         ttk.Label(f, text="スマホの LINE で QR コードを読み取ってください",
-                  font=(self.font_family, 13)).pack(pady=(0, 8))
+                  font=self.fonts["heading"]).pack(pady=(0, 8))
         self.qr_canvas = tk.Canvas(f, width=self.px(300), height=self.px(300), bg="white",
                                    highlightthickness=1, highlightbackground="#ccc")
         self.qr_canvas.pack()
-        self.pin_label = ttk.Label(f, text="", font=(self.font_family, 28, "bold"),
+        self.pin_label = ttk.Label(f, text="", font=self.fonts["pin"],
                                    foreground="#06c755")
         self.pin_label.pack(pady=8)
         self.login_status = ttk.Label(f, text="", wraplength=self.px(500))
@@ -276,6 +342,12 @@ class App:
         self.me_label = ttk.Label(top, text="")
         self.me_label.pack(side="left")
         ttk.Button(top, text="ログアウト", command=self.logout).pack(side="right")
+        zf = ttk.Frame(top)
+        zf.pack(side="right", padx=self.px(8))
+        ttk.Button(zf, text="A−", width=3, command=lambda: self.zoom(-1)).pack(side="left")
+        self.size_label = ttk.Label(zf, text=f"{self.font_size}pt", width=5, anchor="center")
+        self.size_label.pack(side="left")
+        ttk.Button(zf, text="A＋", width=3, command=lambda: self.zoom(+1)).pack(side="left")
         ttk.Button(top, text="一覧を更新", command=self.reload_chats).pack(side="right", padx=4)
         self.poll_label = ttk.Label(top, text="", foreground="#888")
         self.poll_label.pack(side="right", padx=8)
@@ -290,7 +362,7 @@ class App:
         lf = ttk.Frame(left)
         lf.pack(fill="both", expand=True)
         self.chat_list = tk.Listbox(lf, activestyle="none", exportselection=False,
-                                    font=(self.font_family, 10))
+                                    font=self.fonts["body"])
         sb = ttk.Scrollbar(lf, command=self.chat_list.yview)
         self.chat_list.configure(yscrollcommand=sb.set)
         self.chat_list.pack(side="left", fill="both", expand=True)
@@ -300,19 +372,19 @@ class App:
 
         right = ttk.Frame(pane)
         self.chat_title = ttk.Label(right, text="トークを選択してください",
-                                    font=(self.font_family, 12, "bold"))
+                                    font=self.fonts["title"])
         self.chat_title.pack(fill="x", pady=(0, 4))
         mf = ttk.Frame(right)   # pack は入力欄の後（入力欄を優先して確保するため）
         self.msg_text = tk.Text(mf, wrap="word", state="disabled",
-                                font=(self.font_family, 10), padx=self.px(8), pady=self.px(6),
+                                font=self.fonts["body"], padx=self.px(8), pady=self.px(6),
                                 bg="#8cabd8")
         msb = ttk.Scrollbar(mf, command=self.msg_text.yview)
         self.msg_text.configure(yscrollcommand=msb.set)
         self.msg_text.pack(side="left", fill="both", expand=True)
         msb.pack(side="right", fill="y")
         t = self.msg_text
-        t.tag_configure("meta", foreground="#2b3a55", font=(self.font_family, 8))
-        t.tag_configure("me_meta", foreground="#2b3a55", font=(self.font_family, 8),
+        t.tag_configure("meta", foreground="#2b3a55", font=self.fonts["small"])
+        t.tag_configure("me_meta", foreground="#2b3a55", font=self.fonts["small"],
                         justify="right")
         t.tag_configure("other", background="white", lmargin1=self.px(4), lmargin2=self.px(4),
                         rmargin=self.px(120), spacing3=self.px(8))
@@ -326,7 +398,7 @@ class App:
             side="bottom", anchor="e")
         inp = ttk.Frame(right)
         inp.pack(side="bottom", fill="x", pady=(self.px(4), 0))
-        self.input = tk.Text(inp, height=3, wrap="word", font=(self.font_family, 10))
+        self.input = tk.Text(inp, height=3, wrap="word", font=self.fonts["body"])
         self.input.pack(side="left", fill="x", expand=True)
         self.input.bind("<Return>", self._on_enter)
         self.send_btn = ttk.Button(inp, text="送信\n(Enter)", command=self.send)
