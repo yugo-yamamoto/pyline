@@ -37,6 +37,7 @@ FONT_SIZE_DEFAULT, FONT_SIZE_MIN, FONT_SIZE_MAX = 10, 6, 32
 FONT_ROLES = {"body": (10, "normal"), "small": (8, "normal"), "log": (9, "normal"),
               "title": (12, "bold"), "heading": (13, "normal"), "pin": (28, "bold")}
 POLL_INTERVAL = 5          # 秒。短くしすぎるとアカウント制限のリスクがある
+STICKER_MAX_PX = 140       # スタンプの最大表示サイズ（100% 基準）
 JP_FONTS = ["Yu Gothic UI", "游ゴシック", "Yu Gothic", "Meiryo", "メイリオ",
             "BIZ UDGothic", "Noto Sans CJK JP", "Noto Sans JP", "IPAexGothic",
             "TakaoPGothic"]
@@ -65,6 +66,9 @@ class App:
         self.current = None
         self.polling = False
         self.name_lookup_pending = set()
+        self.sticker_images = {}   # STKID -> PhotoImage（参照を持たないと消える）
+        self.sticker_pending = set()
+        self.sticker_failed = {}   # STKID -> 再試行してよい時刻（inf なら諦める）
 
         self._build_log_area()
         self.login_frame = self._build_login()
@@ -391,6 +395,9 @@ class App:
         t.tag_configure("me", background="#a5e87a", justify="right",
                         lmargin1=self.px(120), lmargin2=self.px(120),
                         rmargin=self.px(4), spacing3=self.px(8))
+        t.tag_configure("sticker_other", lmargin1=self.px(4), spacing3=self.px(8))
+        t.tag_configure("sticker_me", justify="right", rmargin=self.px(4),
+                        spacing3=self.px(8))
 
         # 下端から先に確保する。tkinter は後から pack した部品から縮めるので、
         # 入力欄を先に置けば、狭いときはメッセージ表示の方が縮む。
@@ -525,10 +532,55 @@ class App:
                     unknown.add(m["from"])
                     name = m["from"][:8] + "…"
                 t.insert("end", f"{name}  {ts}\n", "meta")
-            t.insert("end", f" {LineClient.display_text(m)} \n", "me" if mine else "other")
+            img = self.sticker_image(m.get("sticker_id"))
+            if img is not None:
+                # 画像は吹き出しの背景なしで、左右寄せだけ合わせる
+                tag = "sticker_me" if mine else "sticker_other"
+                start = t.index("end-1c")
+                t.image_create("end", image=img)
+                t.insert("end", "\n")
+                t.tag_add(tag, start, "end-1c")
+            else:
+                t.insert("end", f" {LineClient.display_text(m)} \n",
+                         "me" if mine else "other")
         t.configure(state="disabled")
         t.see("end")
         self.lookup_names(unknown)
+
+    # ------------------------------------------------------------------ スタンプ
+    def sticker_image(self, stkid):
+        """読み込み済みなら PhotoImage を返す。未取得なら取得を始めて None。"""
+        if not stkid:
+            return None
+        img = self.sticker_images.get(stkid)
+        if img is not None:
+            return img
+        if time.time() < self.sticker_failed.get(stkid, 0):
+            return None            # 失敗直後は再試行しない（次の再描画で再挑戦）
+        if stkid not in self.sticker_pending:
+            self.sticker_pending.add(stkid)
+
+            def ok(data):
+                self.sticker_pending.discard(stkid)
+                try:
+                    img = tk.PhotoImage(data=data)   # Tk 8.6 は PNG を標準で読める
+                except tk.TclError as e:
+                    self.log(f"スタンプ画像を読めません stkid={stkid}: {e}")
+                    self.sticker_failed[stkid] = float("inf")   # 画像が壊れている
+                    return
+                # 標準の PhotoImage は整数分の 1 にしか縮小できない
+                limit = self.px(STICKER_MAX_PX)
+                factor = max(1, -(-max(img.width(), img.height()) // limit))
+                if factor > 1:
+                    img = img.subsample(factor)
+                self.sticker_images[stkid] = img
+                self.render_messages()
+
+            def err(_e):
+                self.sticker_pending.discard(stkid)
+                self.sticker_failed[stkid] = time.time() + 30   # 通信エラーは 30 秒後に再試行
+            self.bg(lambda: self.client.fetch_sticker(stkid), ok, err)
+        return None
 
     def lookup_names(self, mids):
         mids = {m for m in mids if m} - self.name_lookup_pending

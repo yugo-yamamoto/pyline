@@ -45,6 +45,11 @@ ERR_INVALID_LENGTH = 6
 ERR_E2EE_RETRY_ENCRYPT = 82
 ERR_OLD_GROUP_KEY = 99
 
+CTYPE_STICKER = 7
+# スタンプの静止画（参考リポジトリと同じ公開 CDN。認証不要）
+STICKER_URL = ("https://stickershop.line-scdn.net/stickershop/v1/sticker/"
+               "{stkid}/android/sticker.png")
+
 OP_SEND_MESSAGE = 25
 OP_RECEIVE_MESSAGE = 26
 
@@ -348,6 +353,11 @@ class LineClient:
             "to_type": m.get(3, 0), "time": m.get(5) or int(time.time() * 1000),
             "ctype": m.get(15, 0), "text": m.get(10),
         }
+        meta = m.get(18) or {}
+        if msg["ctype"] == CTYPE_STICKER and isinstance(meta, dict):
+            stkid = str(meta.get("STKID") or "").strip()
+            if stkid.isdigit():
+                msg["sticker_id"] = stkid
         if m.get(20):
             try:
                 msg["text"] = self.decrypt(m)
@@ -356,6 +366,21 @@ class LineClient:
                 msg["text"] = None
                 msg["decrypt_error"] = True
         return msg
+
+    def fetch_sticker(self, stkid):
+        """スタンプの静止画 PNG を返す。~/.pyline/stickers にキャッシュする。"""
+        if not str(stkid).isdigit():
+            raise ValueError(f"不正なスタンプ ID: {stkid}")
+        path = self.path.parent / "stickers" / f"{stkid}.png"
+        if path.exists() and path.stat().st_size > 0:
+            return path.read_bytes()
+        r = self._http().get(STICKER_URL.format(stkid=stkid), timeout=(10, 30))
+        r.raise_for_status()
+        if not r.content.startswith(b"\x89PNG"):
+            raise ValueError(f"PNG ではありません (stkid={stkid})")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(r.content)
+        return r.content
 
     @staticmethod
     def display_text(msg):
