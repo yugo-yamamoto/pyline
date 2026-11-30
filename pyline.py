@@ -379,6 +379,9 @@ class App:
         self.chat_list.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
         self.chat_list.bind("<<ListboxSelect>>", self.on_select_chat)
+        # vi 風: j で下、k で上（一覧にフォーカスがあるときだけ。入力欄では普通に文字が打てる）
+        self.chat_list.bind("<KeyPress-j>", lambda e: self._move_chat(+1))
+        self.chat_list.bind("<KeyPress-k>", lambda e: self._move_chat(-1))
         pane.add(left, weight=1)
 
         right = ttk.Frame(pane)
@@ -512,6 +515,23 @@ class App:
             self.chats.remove(entry)
         self.chats.insert(0, entry)
         self.render_chat_list()
+
+    def _move_chat(self, delta):
+        """一覧の選択を delta 行動かす（↑↓キーと同じ動き）。"""
+        lb = self.chat_list
+        n = lb.size()
+        if n == 0:
+            return "break"
+        sel = lb.curselection()
+        cur = sel[0] if sel else lb.index("active")
+        new = max(0, min(n - 1, cur + delta))
+        if new != cur or not sel:
+            lb.selection_clear(0, "end")
+            lb.selection_set(new)
+            lb.activate(new)
+            lb.see(new)
+            self.on_select_chat()
+        return "break"
 
     def on_select_chat(self, _evt=None):
         sel = self.chat_list.curselection()
