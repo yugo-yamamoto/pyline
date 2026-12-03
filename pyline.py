@@ -791,13 +791,15 @@ class App:
 
     # ------------------------------------------------------------------ 既読を送る
     def latest_incoming_id(self, chat):
-        """chat で相手から来た最新のメッセージ ID（int）。無ければ None。"""
-        msgs = sorted(self.messages.get(chat, {}).values(), key=lambda m: m["time"])
-        for m in reversed(msgs):
-            mid = m.get("id")
-            if m["from"] != self.client.mid and isinstance(mid, str) and mid.isdigit():
-                return int(mid)
-        return None
+        """chat で相手から来たメッセージのうち、ID が最大のもの（int）。無ければ None。
+
+        時刻順の最後ではなく ID の最大を使う。ほぼ同時に届いた複数のメッセージ（文字＋Flex など）は
+        ID の大小が届いた順と逆になることがあり、サーバーは ID で未読を数えるため。
+        """
+        ids = [int(m["id"]) for m in self.messages.get(chat, {}).values()
+               if m["from"] != self.client.mid and isinstance(m.get("id"), str)
+               and m["id"].isdigit()]
+        return max(ids, default=None)
 
     def _update_read_button(self):
         chat = self.current
