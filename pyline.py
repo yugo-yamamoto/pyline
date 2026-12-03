@@ -82,6 +82,7 @@ class App:
         self.loaded = set()        # 履歴取得済みのトーク
         self.unread = set()
         self.last_time = {}        # chat mid -> 最終更新ミリ秒
+        self.read_sent = {}        # chat mid -> こちらが既読を送った位置のメッセージ ID（int）
         self.read_marks = {}       # chat mid -> {読んだ人の mid: 既読位置のメッセージ ID}
         self.current = None
         self.polling = False
@@ -95,7 +96,19 @@ class App:
         self.login_frame = self._build_login()
         self.main_frame = self._build_main()
         self._bind_zoom_keys()
+        # Tab の順番: 画面の左上から右下へ（上の列 → 左の列 → 右の列 → 下のログ欄）
+        self.focus_order = [
+            self.reload_btn, self.zoom_out_btn, self.zoom_in_btn, self.logout_btn,
+            self.filter_entry, self.chat_list,
+            self.read_btn, self.msg_text, self.input, self.send_btn,
+            self.copy_btn, self.clear_btn, self.log_text,
+        ]
         self._bind_tab_traversal(self.input, self.msg_text, self.log_text)
+        for seq, d in (("<Tab>", +1), ("<Shift-Tab>", -1), ("<ISO_Left_Tab>", -1)):
+            try:
+                root.bind_all(seq, lambda e, d=d: self._focus_step(e.widget, d))
+            except tk.TclError:
+                pass                              # Windows には ISO_Left_Tab が無い
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         root.after(100, self._drain)
         if self.font_warning:
@@ -202,6 +215,8 @@ class App:
             r.bind_all(seq, lambda e: self.zoom(-1))
         for seq in ("<Control-0>", "<Control-KP_0>"):
             r.bind_all(seq, lambda e: self.zoom(0))
+        for seq in ("<Control-r>", "<Control-R>"):
+            r.bind_all(seq, lambda e: (self.mark_read(), "break")[1])
         r.bind_all("<Control-MouseWheel>",
                    lambda e: self.zoom(+1 if e.delta > 0 else -1))
         r.bind_all("<Control-Button-4>", lambda e: self.zoom(+1))   # X11 のホイール
@@ -247,11 +262,14 @@ class App:
         f.pack(side="bottom", fill="x", padx=6, pady=(0, 6))
         bar = ttk.Frame(f)
         bar.pack(fill="x")
-        self._focus_ring(bar, lambda p: ttk.Button(p, text="ログをコピー", command=self.copy_log)
-                         ).pack(side="left", padx=2, pady=2)
-        self._focus_ring(bar, lambda p: ttk.Button(p, text="クリア",
-                                                   command=lambda: self._log_set(""))
-                         ).pack(side="left", padx=2)
+        ring = self._focus_ring(bar, lambda p: ttk.Button(p, text="ログをコピー",
+                                                          command=self.copy_log))
+        ring.pack(side="left", padx=2, pady=2)
+        self.copy_btn = ring.inner
+        ring = self._focus_ring(bar, lambda p: ttk.Button(p, text="クリア",
+                                                          command=lambda: self._log_set("")))
+        ring.pack(side="left", padx=2)
+        self.clear_btn = ring.inner
         self.log_text = tk.Text(f, height=6, wrap="word", state="disabled",
                                 font=self.fonts["log"], bg="#f6f6f6", **self._focus_hl())
         self.log_text.pack(fill="x", padx=2, pady=2)
@@ -383,6 +401,7 @@ class App:
         self.log(f"ログインしました: {name}")
         self.login_frame.pack_forget()
         self.main_frame.pack(fill="both", expand=True)
+        self.chat_list.focus_set()          # 開いたときはトーク一覧から操作できるように
         self.me_label.configure(text=f"ログイン中: {name}")
         self.reload_chats()
         self.start_polling()
@@ -394,18 +413,26 @@ class App:
         top.pack(fill="x")
         self.me_label = ttk.Label(top, text="")
         self.me_label.pack(side="left")
-        self._focus_ring(top, lambda p: ttk.Button(p, text="ログアウト", command=self.logout)
-                         ).pack(side="right")
+        ring = self._focus_ring(top, lambda p: ttk.Button(p, text="ログアウト",
+                                                          command=self.logout))
+        ring.pack(side="right")
+        self.logout_btn = ring.inner
         zf = ttk.Frame(top)
         zf.pack(side="right", padx=self.px(8))
-        self._focus_ring(zf, lambda p: ttk.Button(p, text="A−", width=3,
-                                                  command=lambda: self.zoom(-1))).pack(side="left")
+        ring = self._focus_ring(zf, lambda p: ttk.Button(p, text="A−", width=3,
+                                                         command=lambda: self.zoom(-1)))
+        ring.pack(side="left")
+        self.zoom_out_btn = ring.inner
         self.size_label = ttk.Label(zf, text=f"{self.font_size}pt", width=5, anchor="center")
         self.size_label.pack(side="left")
-        self._focus_ring(zf, lambda p: ttk.Button(p, text="A＋", width=3,
-                                                  command=lambda: self.zoom(+1))).pack(side="left")
-        self._focus_ring(top, lambda p: ttk.Button(p, text="一覧を更新", command=self.reload_chats)
-                         ).pack(side="right", padx=4)
+        ring = self._focus_ring(zf, lambda p: ttk.Button(p, text="A＋", width=3,
+                                                         command=lambda: self.zoom(+1)))
+        ring.pack(side="left")
+        self.zoom_in_btn = ring.inner
+        ring = self._focus_ring(top, lambda p: ttk.Button(p, text="一覧を更新",
+                                                          command=self.reload_chats))
+        ring.pack(side="right", padx=4)
+        self.reload_btn = ring.inner
         self.poll_label = ttk.Label(top, text="", foreground="#888")
         self.poll_label.pack(side="right", padx=8)
 
@@ -415,8 +442,9 @@ class App:
         left = ttk.Frame(pane)
         self.filter_var = tk.StringVar()
         self.filter_var.trace_add("write", lambda *_: self.render_chat_list())
-        self._focus_ring(left, lambda p: ttk.Entry(p, textvariable=self.filter_var)
-                         ).pack(fill="x", pady=(0, 4))
+        ring = self._focus_ring(left, lambda p: ttk.Entry(p, textvariable=self.filter_var))
+        ring.pack(fill="x", pady=(0, 4))
+        self.filter_entry = ring.inner
         lf = ttk.Frame(left)
         lf.pack(fill="both", expand=True)
         self.chat_list = tk.Listbox(lf, activestyle="none", exportselection=False,
@@ -427,14 +455,29 @@ class App:
         sb.pack(side="right", fill="y")
         self.chat_list.bind("<<ListboxSelect>>", self.on_select_chat)
         # vi 風: j で下、k で上（一覧にフォーカスがあるときだけ。入力欄では普通に文字が打てる）
+        self.chat_list.bind("<Down>", lambda e: self._move_chat(+1))
+        self.chat_list.bind("<Up>", lambda e: self._move_chat(-1))
         self.chat_list.bind("<KeyPress-j>", lambda e: self._move_chat(+1))
         self.chat_list.bind("<KeyPress-k>", lambda e: self._move_chat(-1))
         pane.add(left, weight=1)
 
         right = ttk.Frame(pane)
-        self.chat_title = ttk.Label(right, text="トークを選択してください",
+        head = ttk.Frame(right)
+        head.pack(fill="x", pady=(0, 4))
+        self.chat_title = ttk.Label(head, text="トークを選択してください",
                                     font=self.fonts["title"])
-        self.chat_title.pack(fill="x", pady=(0, 4))
+        self.chat_title.pack(side="left", fill="x", expand=True)
+        # 既読はこのボタン（か Ctrl+R）を押したときだけ送る。開いただけでは送らない
+        read_ring = self._focus_ring(
+            head, lambda p: ttk.Button(p, text="既読にする (Ctrl+R)", command=self.mark_read))
+        read_ring.pack(side="right")
+        self.read_btn = read_ring.inner
+        self.read_btn.configure(state="disabled")
+        for seq in ("<Return>", "<KP_Enter>"):
+            self.read_btn.bind(seq, lambda e: (self.read_btn.invoke(), "break")[1])
+        self.read_state = ttk.Label(head, text="", foreground="#888",
+                                    font=self.fonts["small"])
+        self.read_state.pack(side="right", padx=(0, self.px(6)))
         mf = ttk.Frame(right)   # pack は入力欄の後（入力欄を優先して確保するため）
         self.msg_text = tk.Text(mf, wrap="word", state="disabled",
                                 font=self.fonts["body"], padx=self.px(8), pady=self.px(6),
@@ -464,11 +507,12 @@ class App:
         inp = ttk.Frame(right)
         inp.pack(side="bottom", fill="x", pady=(self.px(4), 0))
         # Enter は Text 標準のまま改行（送信はしない）
-        self.input = tk.Text(inp, height=3, wrap="word", font=self.fonts["body"],
+        self.input = tk.Text(inp, height=3, width=20, wrap="word", font=self.fonts["body"],
                              **self._focus_hl())
-        self.input.pack(side="left", fill="x", expand=True)
         send_ring = self._focus_ring(inp, lambda p: ttk.Button(p, text="送信", command=self.send))
+        # 送信ボタンを先に置く（入力欄が幅を取りすぎてボタンが隠れないように）
         send_ring.pack(side="right", fill="y", padx=(self.px(4), 0))
+        self.input.pack(side="left", fill="x", expand=True)
         self.send_btn = send_ring.inner
         # ttk.Button は標準では Space でしか押せないので Enter でも押せるようにする
         for seq in ("<Return>", "<KP_Enter>"):
@@ -576,7 +620,8 @@ class App:
             return "break"
         sel = lb.curselection()
         cur = sel[0] if sel else lb.index("active")
-        new = max(0, min(n - 1, cur + delta))
+        # 何も選んでいないとき（起動直後など）は、まず今の位置（先頭）を選ぶ
+        new = max(0, min(n - 1, cur + delta if sel else cur))
         if new != cur or not sel:
             lb.selection_clear(0, "end")
             lb.selection_set(new)
@@ -716,6 +761,48 @@ class App:
         t.configure(state="disabled")
         t.see("end")
         self.lookup_names(unknown)
+        self._update_read_button()
+
+    # ------------------------------------------------------------------ 既読を送る
+    def latest_incoming_id(self, chat):
+        """chat で相手から来た最新のメッセージ ID（int）。無ければ None。"""
+        msgs = sorted(self.messages.get(chat, {}).values(), key=lambda m: m["time"])
+        for m in reversed(msgs):
+            mid = m.get("id")
+            if m["from"] != self.client.mid and isinstance(mid, str) and mid.isdigit():
+                return int(mid)
+        return None
+
+    def _update_read_button(self):
+        chat = self.current
+        latest = self.latest_incoming_id(chat) if chat else None
+        if latest is None:
+            self.read_btn.configure(state="disabled")
+            self.read_state.configure(text="")
+        elif self.read_sent.get(chat, -1) >= latest:
+            self.read_btn.configure(state="disabled")
+            self.read_state.configure(text="既読送信済み")
+        else:
+            self.read_btn.configure(state="normal")
+            self.read_state.configure(text="既読は未送信")
+
+    def mark_read(self):
+        """表示中のトークを、相手から来た最新のメッセージまで既読にする（相手に既読が付く）。"""
+        chat = self.current
+        latest = self.latest_incoming_id(chat) if chat else None
+        if latest is None or self.read_sent.get(chat, -1) >= latest:
+            return
+        self.read_btn.configure(state="disabled")
+        name = self.names.get(chat, chat[:8])
+
+        def ok(_r):
+            self.read_sent[chat] = max(self.read_sent.get(chat, -1), latest)
+            self.log(f"既読を送りました: {name}")
+            self._update_read_button()
+
+        def err(_e):
+            self._update_read_button()
+        self.bg(lambda: self.client.send_read_receipt(chat, str(latest)), ok, err)
 
     def _render_flex(self, t, flex, mine):
         """Flex メッセージ: 代替テキスト → 文字と画像を出現順に縦に並べる。"""
@@ -943,12 +1030,10 @@ class App:
     def _bind_tab_traversal(self, *widgets):
         """Text は標準で Tab をタブ文字として取り込むので、フォーカス移動に変える。"""
         def nxt(e):
-            e.widget.tk_focusNext().focus_set()
-            return "break"
+            return self._focus_step(e.widget, +1) or "break"
 
         def prv(e):
-            e.widget.tk_focusPrev().focus_set()
-            return "break"
+            return self._focus_step(e.widget, -1) or "break"
         for w in widgets:
             w.bind("<Tab>", nxt)
             w.bind("<Shift-Tab>", prv)
@@ -956,6 +1041,34 @@ class App:
                 w.bind("<ISO_Left_Tab>", prv)     # X11 での Shift+Tab（Windows には無い）
             except tk.TclError:
                 pass
+
+    def _focus_step(self, w, d):
+        """メイン画面では focus_order の順に Tab で移る（押せない・見えない部品は飛ばす）。
+
+        それ以外（ログイン画面・アルバムのウィンドウ）は Tk 標準の順番に任せる。
+        """
+        if not isinstance(w, tk.Misc) or w.winfo_toplevel() is not self.root \
+                or not self.main_frame.winfo_ismapped():
+            if isinstance(w, tk.Text):        # Text は標準だとタブ文字を入れてしまう
+                (w.tk_focusNext() if d > 0 else w.tk_focusPrev()).focus_set()
+                return "break"
+            return None                        # 標準の Tab 処理へ
+
+        def usable(x):
+            if not x.winfo_viewable():
+                return False
+            try:
+                return not x.instate(["disabled"])       # ttk 部品
+            except AttributeError:
+                return True                              # tk 部品（Text は読み取り専用でも可）
+        order = self.focus_order
+        i = order.index(w) if w in order else -1 if d > 0 else len(order)
+        for k in range(1, len(order) + 1):
+            cand = order[(i + d * k) % len(order)]
+            if usable(cand):
+                cand.focus_set()
+                break
+        return "break"
 
     def send(self):
         if not self.current:

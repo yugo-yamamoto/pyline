@@ -860,6 +860,15 @@ class LineClient:
             self._req_seq += 1
             return self._req_seq
 
+    def send_read_receipt(self, chat_mid, last_message_id):
+        """chat_mid のトークを last_message_id まで既読にする（相手に既読が付く）。"""
+        if not (isinstance(chat_mid, str) and _MID_RE.fullmatch(chat_mid)):
+            raise ValueError("不正なトーク ID")
+        if not (isinstance(last_message_id, str) and last_message_id.isdigit()):
+            raise ValueError("不正なメッセージ ID")
+        self.talk("sendChatChecked", [T.i32(1, self._next_seq()), T.str(2, chat_mid),
+                                      T.str(3, last_message_id)])
+
     def _send_fields(self, to, text, sealed):
         msg = [T.str(2, to), T.i64(5, 0), T.i64(6, 0), T.bool(14, False),
                T.i32(15, 0), T.byte(19, 0)]
