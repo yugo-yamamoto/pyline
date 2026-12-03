@@ -1,0 +1,127 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="700" viewBox="0 0 900 700"
+     font-family="'Yu Gothic UI','Yu Gothic','Meiryo','BIZ UDGothic','Noto Sans CJK JP',sans-serif" font-size="13">
+  <!-- PyLine のメイン画面（ダミーのイラスト。名前・内容は架空） -->
+  <defs>
+    <style>
+      .btn { fill:#f3f3f3; stroke:#adadad; }
+      .ring { fill:none; stroke:#c8c8c8; stroke-width:3; }
+      .focus { fill:none; stroke:#1a73e8; stroke-width:3; }
+      .small { font-size:11px; fill:#2b3a55; }
+      .gray { fill:#888; }
+      .num circle { fill:#e5484d; }
+      .num text { fill:#fff; font-size:13px; font-weight:bold; text-anchor:middle; }
+    </style>
+  </defs>
+
+  <!-- ウィンドウ枠 -->
+  <rect x="0.5" y="0.5" width="899" height="699" rx="8" fill="#f0f0f0" stroke="#999"/>
+  <rect x="0.5" y="0.5" width="899" height="30" rx="8" fill="#ffffff" stroke="#999"/>
+  <rect x="1" y="20" width="898" height="11" fill="#ffffff"/>
+  <rect x="10" y="8" width="14" height="14" rx="3" fill="#06c755"/>
+  <text x="32" y="20">PyLine</text>
+  <text x="830" y="20" class="gray">—　☐　✕</text>
+
+  <!-- 上の列 -->
+  <text x="14" y="56">ログイン中: 山田 太郎</text>
+  <text x="352" y="56" class="gray">受信確認 10:15:42</text>
+  <rect x="470" y="40" width="140" height="26" class="ring"/><rect x="473" y="43" width="134" height="20" class="btn"/>
+  <text x="485" y="58">一覧を更新 (Ctrl+R)</text>
+  <rect x="624" y="40" width="40" height="26" class="ring"/><rect x="627" y="43" width="34" height="20" class="btn"/>
+  <text x="636" y="58">A−</text>
+  <text x="672" y="58">10pt</text>
+  <rect x="706" y="40" width="40" height="26" class="ring"/><rect x="709" y="43" width="34" height="20" class="btn"/>
+  <text x="716" y="58">A＋</text>
+  <rect x="800" y="40" width="88" height="26" class="ring"/><rect x="803" y="43" width="82" height="20" class="btn"/>
+  <text x="815" y="58">ログアウト</text>
+
+  <!-- 左の列: 絞り込み + トーク一覧 -->
+  <rect x="10" y="76" width="250" height="28" class="ring"/>
+  <rect x="13" y="79" width="244" height="22" fill="#fff" stroke="#bbb"/>
+  <text x="20" y="95" class="gray">（絞り込み）</text>
+  <rect x="10" y="110" width="250" height="400" class="focus"/>
+  <rect x="12" y="112" width="246" height="396" fill="#fff"/>
+  <rect x="12" y="140" width="246" height="24" fill="#0078d7"/>
+  <g>
+    <text x="18" y="131">● [G] 料理サークル</text>
+    <text x="18" y="157" fill="#fff">　 [G] 夏合宿 2026</text>
+    <text x="18" y="183">● 佐藤 花子</text>
+    <text x="18" y="209">　 お知らせ公式</text>
+    <text x="18" y="235">　 鈴木 一郎</text>
+    <text x="18" y="261">　 [G] 家族</text>
+    <text x="18" y="287">　 田中 美咲</text>
+    <text x="18" y="313">　 高橋 健</text>
+  </g>
+
+  <!-- 右の列: トーク名と既読ボタン -->
+  <text x="276" y="96" font-size="16" font-weight="bold">夏合宿 2026</text>
+  <text x="624" y="94" class="gray" font-size="11">既読は未送信</text>
+  <rect x="722" y="76" width="166" height="28" class="ring"/><rect x="725" y="79" width="160" height="22" class="btn"/>
+  <text x="737" y="95">既読にする (Ctrl+M)</text>
+
+  <!-- トーク表示欄 -->
+  <rect x="270" y="110" width="618" height="400" class="ring"/>
+  <rect x="272" y="112" width="614" height="396" fill="#8cabd8"/>
+  <text x="282" y="130" class="small">佐藤 花子  12/03 10:02</text>
+  <rect x="282" y="136" width="300" height="24" fill="#fff"/>
+  <text x="288" y="153">明日の集合は 9 時に駅前です</text>
+
+  <text x="282" y="180" class="small">自分  12/03 10:05  既読 2</text>
+  <rect x="282" y="186" width="190" height="24" fill="#a5e87a"/>
+  <text x="288" y="203">了解です！(OK)</text>
+  <circle cx="404" cy="198" r="9" fill="#ffd43b"/><text x="398" y="203" font-size="11">ok</text>
+
+  <text x="282" y="230" class="small">鈴木 一郎  12/03 10:07</text>
+  <!-- スタンプ（ダミー） -->
+  <circle cx="320" cy="272" r="34" fill="#ffe08a" stroke="#d9a400"/>
+  <circle cx="308" cy="264" r="4"/><circle cx="332" cy="264" r="4"/>
+  <path d="M304 282 Q320 296 336 282" stroke="#000" stroke-width="3" fill="none"/>
+
+  <text x="282" y="328" class="small">佐藤 花子  12/03 10:12</text>
+  <rect x="282" y="334" width="300" height="24" fill="#fff"/>
+  <text x="288" y="351">📷 アルバム「夏合宿」に写真12枚</text>
+  <!-- 表紙（ダミー） -->
+  <rect x="282" y="362" width="150" height="100" fill="#cfe3ff" stroke="#7aa7e0"/>
+  <path d="M290 452 L330 410 L360 438 L380 420 L424 452 Z" fill="#6aa86a"/>
+  <circle cx="400" cy="384" r="10" fill="#ffcc4d"/>
+  <rect x="282" y="466" width="300" height="24" fill="#fff"/>
+  <text x="288" y="483">🖼 </text>
+  <text x="308" y="483" fill="#0645ad" text-decoration="underline">アルバムを見る</text>
+
+  <!-- 入力欄・送信 -->
+  <rect x="270" y="518" width="530" height="60" class="ring"/>
+  <rect x="272" y="520" width="526" height="56" fill="#fff"/>
+  <text x="280" y="540">了解しました。</text>
+  <text x="280" y="558">駅前のどこですか？</text>
+  <rect x="806" y="518" width="82" height="60" class="ring"/><rect x="809" y="521" width="76" height="54" class="btn"/>
+  <text x="832" y="553">送信</text>
+  <text x="888" y="594" class="gray" font-size="11" text-anchor="end">Enter で改行 ／ Tab で送信ボタンへ → Enter か Space で送信</text>
+
+  <!-- イベントログ -->
+  <rect x="8" y="604" width="884" height="88" fill="none" stroke="#c8c8c8"/>
+  <rect x="16" y="597" width="78" height="14" fill="#f0f0f0"/>
+  <text x="20" y="609" font-size="12">イベントログ</text>
+  <rect x="14" y="614" width="80" height="24" class="ring"/><rect x="17" y="617" width="74" height="18" class="btn"/>
+  <text x="28" y="631">▼ 畳む</text>
+  <rect x="100" y="614" width="96" height="24" class="ring"/><rect x="103" y="617" width="90" height="18" class="btn"/>
+  <text x="112" y="631">ログをコピー</text>
+  <rect x="202" y="614" width="56" height="24" class="ring"/><rect x="205" y="617" width="50" height="18" class="btn"/>
+  <text x="217" y="631">クリア</text>
+  <rect x="14" y="642" width="872" height="44" fill="#f6f6f6" stroke="#c8c8c8"/>
+  <text x="20" y="658" font-size="11">10:15:30 グループ 3 件 / 友だち 12 件 / 更新日時あり 15 件</text>
+  <text x="20" y="676" font-size="11">10:15:42 受信: 夏合宿 2026 / 佐藤 花子: 📷 アルバム「夏合宿」に写真12枚</text>
+
+  <!-- 番号 -->
+  <g class="num">
+    <g transform="translate(462,40)"><circle r="11"/><text y="5">1</text></g>
+    <g transform="translate(616,40)"><circle r="11"/><text y="5">2</text></g>
+    <g transform="translate(792,40)"><circle r="11"/><text y="5">3</text></g>
+    <g transform="translate(250,90)"><circle r="11"/><text y="5">4</text></g>
+    <g transform="translate(250,124)"><circle r="11"/><text y="5">5</text></g>
+    <g transform="translate(722,76)"><circle r="11"/><text y="5">6</text></g>
+    <g transform="translate(600,180)"><circle r="11"/><text y="5">7</text></g>
+    <g transform="translate(600,410)"><circle r="11"/><text y="5">8</text></g>
+    <g transform="translate(784,530)"><circle r="11"/><text y="5">9</text></g>
+    <g transform="translate(874,530)"><circle r="11"/><text y="5">10</text></g>
+    <g transform="translate(280,626)"><circle r="11"/><text y="5">11</text></g>
+  </g>
+</svg>

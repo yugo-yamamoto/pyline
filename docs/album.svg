@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="420" viewBox="0 0 640 420"
+     font-family="'Yu Gothic UI','Yu Gothic','Meiryo','BIZ UDGothic','Noto Sans CJK JP',sans-serif" font-size="13">
+  <!-- アルバムのウィンドウ（ダミーのイラスト。写真は架空） -->
+  <defs>
+    <g id="photo">
+      <rect width="116" height="116" fill="#cfe3ff"/>
+      <path d="M6 110 L40 64 L64 92 L82 74 L112 110 Z" fill="#6aa86a"/>
+      <circle cx="90" cy="30" r="10" fill="#ffcc4d"/>
+    </g>
+    <g id="photo2">
+      <rect width="116" height="116" fill="#ffe3d6"/>
+      <circle cx="58" cy="52" r="24" fill="#f4a582"/>
+      <rect x="26" y="80" width="64" height="36" rx="18" fill="#e07b5b"/>
+    </g>
+    <g id="video">
+      <rect width="116" height="116" fill="#d9d2f0"/>
+      <circle cx="58" cy="58" r="20" fill="#000" fill-opacity="0.55"/>
+      <path d="M52 48 L52 68 L68 58 Z" fill="#fff"/>
+    </g>
+    <g id="loading"><rect width="116" height="116" fill="#e4e4e4"/></g>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="639" height="419" rx="8" fill="#f0f0f0" stroke="#999"/>
+  <rect x="0.5" y="0.5" width="639" height="30" rx="8" fill="#fff" stroke="#999"/>
+  <rect x="1" y="20" width="638" height="11" fill="#fff"/>
+  <rect x="10" y="8" width="14" height="14" rx="3" fill="#06c755"/>
+  <text x="32" y="20">アルバム「夏合宿」に写真12枚</text>
+  <text x="570" y="20" fill="#888">—　☐　✕</text>
+
+  <text x="12" y="50" font-size="11">12 枚  クリックで原寸を開きます（動画は再生）</text>
+
+  <rect x="10" y="58" width="620" height="310" fill="#fff"/>
+  <use href="#photo"   x="16"  y="64"/>
+  <use href="#photo2"  x="138" y="64"/>
+  <use href="#video"   x="260" y="64"/>
+  <use href="#photo"   x="382" y="64"/>
+  <use href="#photo2"  x="504" y="64"/>
+  <use href="#photo2"  x="16"  y="186"/>
+  <use href="#photo"   x="138" y="186"/>
+  <use href="#loading" x="260" y="186"/>
+  <use href="#loading" x="382" y="186"/>
+  <use href="#loading" x="504" y="186"/>
+
+  <rect x="10" y="378" width="120" height="30" fill="none" stroke="#c8c8c8" stroke-width="3"/>
+  <rect x="13" y="381" width="114" height="24" fill="#f3f3f3" stroke="#adadad"/>
+  <text x="22" y="398" fill="#999">さらに読み込む</text>
+  <rect x="520" y="378" width="110" height="30" fill="none" stroke="#c8c8c8" stroke-width="3"/>
+  <rect x="523" y="381" width="104" height="24" fill="#f3f3f3" stroke="#adadad"/>
+  <text x="533" y="398">閉じる (Esc)</text>
+
+  <g font-weight="bold" text-anchor="middle" fill="#fff">
+    <g transform="translate(140,64)"><circle r="11" fill="#e5484d"/><text y="5">1</text></g>
+    <g transform="translate(262,64)"><circle r="11" fill="#e5484d"/><text y="5">2</text></g>
+    <g transform="translate(262,186)"><circle r="11" fill="#e5484d"/><text y="5">3</text></g>
+    <g transform="translate(134,378)"><circle r="11" fill="#e5484d"/><text y="5">4</text></g>
+  </g>
+</svg>

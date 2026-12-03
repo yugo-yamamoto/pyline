@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="560" height="440" viewBox="0 0 560 440"
+     font-family="'Yu Gothic UI','Yu Gothic','Meiryo','BIZ UDGothic','Noto Sans CJK JP',sans-serif" font-size="13">
+  <!-- 初回ログイン画面（ダミーのイラスト。QR は本物ではない） -->
+  <rect x="0.5" y="0.5" width="559" height="439" rx="8" fill="#f0f0f0" stroke="#999"/>
+  <rect x="0.5" y="0.5" width="559" height="30" rx="8" fill="#fff" stroke="#999"/>
+  <rect x="1" y="20" width="558" height="11" fill="#fff"/>
+  <rect x="10" y="8" width="14" height="14" rx="3" fill="#06c755"/>
+  <text x="32" y="20">PyLine</text>
+
+  <text x="280" y="66" font-size="16" font-weight="bold" text-anchor="middle">スマホの LINE で QR コードを読み取ってください</text>
+
+  <!-- ダミーの QR -->
+  <g transform="translate(200,84)">
+    <rect width="160" height="160" fill="#fff" stroke="#ccc"/>
+    <g fill="#222">
+      <rect x="10" y="10" width="40" height="40"/><rect x="18" y="18" width="24" height="24" fill="#fff"/><rect x="24" y="24" width="12" height="12"/>
+      <rect x="110" y="10" width="40" height="40"/><rect x="118" y="18" width="24" height="24" fill="#fff"/><rect x="124" y="24" width="12" height="12"/>
+      <rect x="10" y="110" width="40" height="40"/><rect x="18" y="118" width="24" height="24" fill="#fff"/><rect x="24" y="124" width="12" height="12"/>
+      <rect x="60" y="14" width="8" height="8"/><rect x="76" y="22" width="8" height="8"/><rect x="92" y="14" width="8" height="8"/>
+      <rect x="60" y="60" width="8" height="8"/><rect x="68" y="76" width="8" height="8"/><rect x="84" y="60" width="8" height="8"/>
+      <rect x="100" y="84" width="8" height="8"/><rect x="116" y="68" width="8" height="8"/><rect x="132" y="92" width="8" height="8"/>
+      <rect x="60" y="100" width="8" height="8"/><rect x="76" y="116" width="8" height="8"/><rect x="92" y="132" width="8" height="8"/>
+      <rect x="116" y="116" width="8" height="8"/><rect x="132" y="132" width="8" height="8"/><rect x="20" y="68" width="8" height="8"/>
+      <rect x="36" y="84" width="8" height="8"/><rect x="108" y="140" width="8" height="8"/><rect x="140" y="112" width="8" height="8"/>
+    </g>
+  </g>
+
+  <text x="280" y="290" font-size="28" font-weight="bold" text-anchor="middle" letter-spacing="2">PIN: 123456</text>
+  <text x="280" y="318" text-anchor="middle">スマホに表示された入力欄にこの PIN を入力してください</text>
+  <text x="280" y="346" text-anchor="middle" fill="#888" font-size="11">（ログイン情報は保存され、次回からは自動でログインします）</text>
+
+  <g transform="translate(184,100)"><circle r="11" fill="#e5484d"/><text y="5" fill="#fff" font-weight="bold" text-anchor="middle">1</text></g>
+  <g transform="translate(150,281)"><circle r="11" fill="#e5484d"/><text y="5" fill="#fff" font-weight="bold" text-anchor="middle">2</text></g>
+</svg>
