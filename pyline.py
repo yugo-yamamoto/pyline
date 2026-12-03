@@ -518,16 +518,14 @@ class App:
         msb.pack(side="right", fill="y")
         t = self.msg_text
         t.tag_configure("meta", foreground="#2b3a55", font=self.fonts["small"])
-        t.tag_configure("me_meta", foreground="#2b3a55", font=self.fonts["small"],
-                        justify="right")
+        t.tag_configure("me_meta", foreground="#2b3a55", font=self.fonts["small"])
         t.tag_configure("other", background="white", lmargin1=self.px(4), lmargin2=self.px(4),
                         rmargin=self.px(120), spacing3=self.px(8))
-        t.tag_configure("me", background="#a5e87a", justify="right",
-                        lmargin1=self.px(120), lmargin2=self.px(120),
-                        rmargin=self.px(4), spacing3=self.px(8))
+        # 自分のメッセージも左揃え（相手と同じ余白）。色（緑）と「自分」の表示で区別する
+        t.tag_configure("me", background="#a5e87a", lmargin1=self.px(4), lmargin2=self.px(4),
+                        rmargin=self.px(120), spacing3=self.px(8))
         t.tag_configure("sticker_other", lmargin1=self.px(4), spacing3=self.px(8))
-        t.tag_configure("sticker_me", justify="right", rmargin=self.px(4),
-                        spacing3=self.px(8))
+        t.tag_configure("sticker_me", lmargin1=self.px(4), spacing3=self.px(8))
         t.tag_configure("link", foreground="#0645ad", underline=True)
 
         # 下端から先に確保する。tkinter は後から pack した部品から縮めるので、
@@ -766,7 +764,7 @@ class App:
             ts = datetime.fromtimestamp(m["time"] / 1000).strftime("%m/%d %H:%M")
             if mine:
                 read = self.read_label(m)
-                t.insert("end", f"{read + '  ' if read else ''}{ts}\n", "me_meta")
+                t.insert("end", f"自分  {ts}{'  ' + read if read else ''}\n", "me_meta")
             else:
                 name = self.names.get(m["from"])
                 if name is None:
