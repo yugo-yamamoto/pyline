@@ -101,7 +101,7 @@ class App:
             self.reload_btn, self.zoom_out_btn, self.zoom_in_btn, self.logout_btn,
             self.filter_entry, self.chat_list,
             self.read_btn, self.msg_text, self.input, self.send_btn,
-            self.copy_btn, self.clear_btn, self.log_text,
+            self.log_toggle_btn, self.copy_btn, self.clear_btn, self.log_text,
         ]
         self._bind_tab_traversal(self.input, self.msg_text, self.log_text)
         for seq, d in (("<Tab>", +1), ("<Shift-Tab>", -1), ("<ISO_Left_Tab>", -1)):
@@ -178,7 +178,9 @@ class App:
     def _save_settings(self):
         try:
             SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
-            SETTINGS_PATH.write_text(json.dumps({"font_size": self.font_size}))
+            SETTINGS_PATH.write_text(json.dumps({
+                "font_size": self.font_size,
+                "log_open": getattr(self, "log_open", True)}))
         except Exception as e:
             self.log(f"設定を保存できません: {e}")
 
@@ -262,6 +264,11 @@ class App:
         f.pack(side="bottom", fill="x", padx=6, pady=(0, 6))
         bar = ttk.Frame(f)
         bar.pack(fill="x")
+        # 開閉ボタン（畳んでもコピーはできる）。状態は settings.json に保存する
+        ring = self._focus_ring(bar, lambda p: ttk.Button(p, width=10,
+                                                          command=self.toggle_log))
+        ring.pack(side="left", padx=2, pady=2)
+        self.log_toggle_btn = ring.inner
         ring = self._focus_ring(bar, lambda p: ttk.Button(p, text="ログをコピー",
                                                           command=self.copy_log))
         ring.pack(side="left", padx=2, pady=2)
@@ -272,7 +279,26 @@ class App:
         self.clear_btn = ring.inner
         self.log_text = tk.Text(f, height=6, wrap="word", state="disabled",
                                 font=self.fonts["log"], bg="#f6f6f6", **self._focus_hl())
-        self.log_text.pack(fill="x", padx=2, pady=2)
+        try:
+            self.log_open = bool(json.loads(SETTINGS_PATH.read_text()).get("log_open", True))
+        except Exception:
+            self.log_open = True
+        self._apply_log_open()
+
+    def toggle_log(self):
+        self.log_open = not self.log_open
+        self._apply_log_open()
+        self._save_settings()
+
+    def _apply_log_open(self):
+        if self.log_open:
+            self.log_text.pack(fill="x", padx=2, pady=2)
+            self.log_toggle_btn.configure(text="▼ 畳む")
+        else:
+            if self.root.focus_get() is self.log_text:
+                self.log_toggle_btn.focus_set()     # 隠す欄にフォーカスを残さない
+            self.log_text.pack_forget()
+            self.log_toggle_btn.configure(text="▶ 開く")
 
     def _append_log(self, line):
         self.log_text.configure(state="normal")
