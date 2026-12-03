@@ -31,7 +31,8 @@ import qrcode
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from line_api import (LineClient, OP_NOTIFIED_READ_MESSAGE,  # noqa: E402
-                      OP_RECEIVE_MESSAGE, OP_SEND_MESSAGE, TransportError)
+                      OP_RECEIVE_MESSAGE, OP_SEND_MESSAGE, TransportError,
+                      album_label)
 from thrift_compact import LineError  # noqa: E402
 
 SESSION_PATH = Path.home() / ".pyline" / "session.json"
@@ -43,6 +44,8 @@ FONT_ROLES = {"body": (10, "normal"), "small": (8, "normal"), "log": (9, "normal
 POLL_INTERVAL = 5          # 秒。短くしすぎるとアカウント制限のリスクがある
 STICKER_MAX_PX = 140       # スタンプの最大表示サイズ（100% 基準）
 FLEX_IMAGE_MAX_PX = 240    # Flex 内の画像の最大表示サイズ（100% 基準）
+ALBUM_THUMB_PX = 160       # アルバム一覧のサムネイルの大きさ（100% 基準）
+ALBUM_WORKERS = 4          # アルバム一覧でサムネイルを同時に取得する数
 # フォーカスのある欄を示す枠（Text/Listbox は highlight*、ttk 部品は枠 Frame の背景色で表す）
 FOCUS_COLOR = "#1a73e8"
 UNFOCUS_COLOR = "#c8c8c8"
@@ -85,6 +88,7 @@ class App:
         self.name_lookup_pending = set()
         self.images = {}           # "stk:ID" / "url:URL" -> PhotoImage（参照を持たないと消える）
         self.image_pending = set()
+        self.album_windows = {}     # (chat, album_id) -> AlbumWindow
         self.image_failed = {}     # キー -> 再試行してよい時刻（inf なら諦める）
 
         self._build_log_area()
@@ -695,6 +699,9 @@ class App:
             if m.get("rich"):
                 self._render_rich(t, m["rich"], mine)
                 continue
+            if m.get("album"):
+                self._render_album(t, m["album"], mine)
+                continue
             img = self.sticker_image(m.get("sticker_id"))
             if img is not None:
                 sid = m["sticker_id"]
@@ -753,17 +760,58 @@ class App:
             self._insert_link(t, label or f"リンク{i if len(links) > 1 else ''}",
                               url, bubble)
 
-    def _insert_link(self, t, label, url, bubble):
-        """クリックで既定ブラウザを開くリンク行（ラベル＋ホスト名）。"""
+    def _insert_link(self, t, label, url, bubble, action=None, icon="🔗"):
+        """クリックで既定ブラウザを開くリンク行（ラベル＋ホスト名）。
+
+        action を渡すとブラウザの代わりにそれを呼ぶ（ラベルだけ表示）。
+        """
         self._img_seq = getattr(self, "_img_seq", 0) + 1
         click_tag = f"lnk{self._img_seq}"
-        host = url.split("/")[2] if "://" in url else url
-        t.insert("end", " 🔗 ", bubble)
-        t.insert("end", f"{label}（{host}）", (bubble, "link", click_tag))
+        if action is None:
+            host = url.split("/")[2] if "://" in url else url
+            label = f"{label}（{host}）"
+            action = lambda: self.open_url(url)
+        t.insert("end", f" {icon} ", bubble)
+        t.insert("end", label, (bubble, "link", click_tag))
         t.insert("end", " \n", bubble)
-        t.tag_bind(click_tag, "<Button-1>", lambda e: self.open_url(url))
+        t.tag_bind(click_tag, "<Button-1>", lambda e: action())
         t.tag_bind(click_tag, "<Enter>", lambda e: t.configure(cursor="hand2"))
         t.tag_bind(click_tag, "<Leave>", lambda e: t.configure(cursor=""))
+
+    def _render_album(self, t, album, mine):
+        """アルバム通知: 「📷 アルバム「…」に写真N枚」→ 表紙 → 「アルバムを見る」。"""
+        bubble = "me" if mine else "other"
+        t.insert("end", f" {album_label(album)} \n", bubble)
+        if not (album.get("chat") and album.get("album_id")):
+            return                    # 取得に必要な値が無いものは文字だけ
+        oid = album.get("cover_oid")
+        if oid:
+            sid = album.get("cover_sid", "a")
+            img = self.album_image(album, oid, sid, self.px(FLEX_IMAGE_MAX_PX))
+            if img is None:
+                t.insert("end", " [画像] \n", bubble)       # 取得中・取得失敗
+            else:
+                url = LineClient.album_image_url(oid, sid)
+                self._insert_image(t, img, mine,
+                                   lambda u=url: self.client.image_file(u))
+        self._insert_link(t, "アルバムを見る", None, bubble, icon="🖼",
+                          action=lambda: self.open_album(album))
+
+    def album_image(self, album, oid, sid, size):
+        return self.remote_image(
+            f"alb:{oid}:{size}",
+            lambda: self.client.fetch_album_image(album["chat"], album["album_id"],
+                                                  oid, size, sid))
+
+    def open_album(self, album):
+        key = (album["chat"], album["album_id"])
+        win = self.album_windows.get(key)
+        if win is not None and win.alive:
+            win.top.deiconify()
+            win.top.lift()
+            win.top.focus_force()
+            return
+        self.album_windows[key] = AlbumWindow(self, album)
 
     def open_url(self, url):
         if not url.startswith(("https://", "http://")):
@@ -1034,6 +1082,174 @@ def system_dpi(root):
         except Exception:
             pass
     return root.winfo_fpixels("1i")
+
+
+class AlbumWindow:
+    """アルバムの写真をサムネイルで並べる別ウィンドウ。
+
+    一覧は 1 ページ（100 件）ずつ取得し、サムネイルは ALBUM_WORKERS 本のスレッドで
+    順に取得する。サムネイルのクリックで原寸（m1200）を関連付けアプリで開く。
+    """
+
+    def __init__(self, app, album):
+        self.app, self.album = app, album
+        self.alive = True
+        self.cursor = ""
+        self.count = 0
+        self.failed = 0
+        self.imgs = []              # PhotoImage の参照（持たないと消える）
+        self.size = app.px(ALBUM_THUMB_PX)
+        self.q = queue.Queue()
+        for _ in range(ALBUM_WORKERS):
+            threading.Thread(target=self._worker, daemon=True).start()
+
+        top = self.top = tk.Toplevel(app.root)
+        top.title(album_label(album).replace("📷 ", ""))
+        top.geometry(f"{app.px(820)}x{app.px(640)}")
+        self.status = ttk.Label(top, text="読み込み中…", font=app.fonts["small"])
+        self.status.pack(side="top", anchor="w", padx=app.px(8), pady=(app.px(6), 0))
+        bar = ttk.Frame(top)
+        bar.pack(side="bottom", fill="x", padx=app.px(8), pady=app.px(6))
+        self.more_btn = tk.Button(bar, text="さらに読み込む", font=app.fonts["body"],
+                                  command=self.load_more, state="disabled",
+                                  **app._focus_hl())
+        self.more_btn.pack(side="left")
+        tk.Button(bar, text="閉じる (Esc)", font=app.fonts["body"], command=self.close,
+                  **app._focus_hl()).pack(side="right")
+        body = ttk.Frame(top)
+        body.pack(side="top", fill="both", expand=True, padx=app.px(8), pady=app.px(6))
+        self.text = tk.Text(body, wrap="char", state="disabled", cursor="arrow",
+                            bg="#ffffff", takefocus=0, borderwidth=0)
+        sb = ttk.Scrollbar(body, command=self.text.yview)
+        self.text.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.text.pack(side="left", fill="both", expand=True)
+        top.bind("<Escape>", lambda e: self.close())
+        top.protocol("WM_DELETE_WINDOW", self.close)
+        top.focus_force()
+        self.load_more()
+
+    # -- 一覧 --------------------------------------------------------------
+    def load_more(self):
+        if self.cursor is None:
+            return
+        self.more_btn.configure(state="disabled")
+        a, cursor = self.album, self.cursor
+        self.app.bg(lambda: self.app.client.album_photos(a["chat"], a["album_id"], cursor),
+                    self._on_page, self._on_page_err)
+
+    def _on_page(self, result):
+        if not self.alive:
+            return
+        photos, self.cursor = result
+        for ph in photos:
+            self._add_placeholder(ph)
+        self.count += len(photos)
+        more = self.cursor is not None
+        self._update_status()
+        self.more_btn.configure(state="normal" if more else "disabled")
+        self.app.log(f"アルバム: {len(photos)} 枚の一覧を取得（計 {self.count} 枚"
+                     f"{'、続きあり' if more else ''}）")
+
+    def _on_page_err(self, _e):
+        if not self.alive:
+            return
+        self.status.configure(text="一覧を取得できませんでした（イベントログを参照）")
+        self.more_btn.configure(state="normal")
+
+    def _update_status(self):
+        more = "（「さらに読み込む」で続きを表示）" if self.cursor is not None else ""
+        fail = f"・取得失敗 {self.failed} 枚" if self.failed else ""
+        self.status.configure(text=f"{self.count} 枚{fail}{more}  "
+                                   "クリックで原寸を開きます（動画は再生）")
+
+    # -- サムネイル --------------------------------------------------------
+    def _add_placeholder(self, ph):
+        t, app = self.text, self.app
+        blank = tk.PhotoImage(width=self.size, height=self.size)
+        blank.put("#e4e4e4", to=(0, 0, self.size, self.size))
+        self.imgs.append(blank)
+        t.configure(state="normal")
+        name = t.image_create("end", image=blank, padx=app.px(3), pady=app.px(3))
+        t.configure(state="disabled")
+        tag = f"ph_{name}"
+        t.tag_add(tag, name)
+        if ph["video"]:
+            t.tag_bind(tag, "<Button-1>", lambda e, p=ph: self.open_video(p))
+        else:
+            url = LineClient.album_image_url(ph["oid"], ph["sid"])
+            t.tag_bind(tag, "<Button-1>",
+                       lambda e, u=url: app.open_image(app.client.image_file(u)))
+        t.tag_bind(tag, "<Enter>", lambda e: t.configure(cursor="hand2"))
+        t.tag_bind(tag, "<Leave>", lambda e: t.configure(cursor="arrow"))
+        self.q.put((name, ph))
+
+    def _worker(self):
+        a = self.album
+        while True:
+            item = self.q.get()
+            if item is None or not self.alive:
+                return
+            name, ph = item
+            try:
+                data = self.app.client.fetch_album_image(a["chat"], a["album_id"],
+                                                         ph["oid"], self.size, ph["sid"])
+                if ph.get("video"):
+                    data = _mark_video(data)
+            except Exception as e:
+                self.app.log(f"アルバムの画像を取得できません: {type(e).__name__}")
+                self.app.ui(self._on_thumb_err)
+                continue
+            self.app.ui(self._set_thumb, name, data)
+
+    def open_video(self, ph):
+        """動画は mp4 を取ってきて関連付けアプリで再生する（初回は取得に時間がかかる）。"""
+        a, app = self.album, self.app
+        app.log("アルバムの動画を取得しています…")
+        app.bg(lambda: app.client.album_video_file(a["chat"], a["album_id"], ph["oid"]),
+               app.open_image)
+
+    def _set_thumb(self, name, data):
+        if not self.alive:
+            return
+        try:
+            img = tk.PhotoImage(data=data)
+            self.text.image_configure(name, image=img)
+            self.imgs.append(img)
+        except tk.TclError as e:
+            self.app.log(f"アルバムの画像を表示できません: {e}")
+
+    def _on_thumb_err(self):
+        if self.alive:
+            self.failed += 1
+            self._update_status()
+
+    def close(self):
+        if not self.alive:
+            return
+        self.alive = False
+        for _ in range(ALBUM_WORKERS):
+            self.q.put(None)
+        self.app.album_windows.pop((self.album["chat"], self.album["album_id"]), None)
+        self.top.destroy()
+
+
+def _mark_video(png):
+    """動画のサムネイルに ▶ を描き足す。"""
+    import io
+    from PIL import Image, ImageDraw
+    with Image.open(io.BytesIO(png)) as im:
+        im = im.convert("RGBA")
+        w, h = im.size
+        r = max(8, min(w, h) // 6)
+        cx, cy = w // 2, h // 2
+        d = ImageDraw.Draw(im)
+        d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(0, 0, 0, 140))
+        d.polygon([(cx - r // 3, cy - r // 2), (cx - r // 3, cy + r // 2),
+                   (cx + r // 2, cy)], fill=(255, 255, 255, 230))
+        out = io.BytesIO()
+        im.save(out, "PNG")
+    return out.getvalue()
 
 
 def main():

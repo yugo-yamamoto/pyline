@@ -16,7 +16,7 @@ import struct
 import threading
 import time
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlparse
 
 import requests
 from cryptography.hazmat.primitives import padding as sym_padding
@@ -65,6 +65,17 @@ CTYPE_RICH = 17                      # リッチメッセージ（画像＋タ�
 IMAGE_MAX_BYTES = 5 * 1024 * 1024    # Flex 内の画像の取得上限
 FLEX_MAX_IMAGES = 6                  # 1 メッセージあたりに取得する画像の上限
 IMAGE_EXT = {"JPEG": "jpg", "PNG": "png", "GIF": "gif", "WEBP": "webp", "BMP": "bmp"}
+
+# アルバム（type=16 は「アルバムに写真を追加」などの通知）。
+# アルバムはトークとは別のサービスで、Album チャネルの通行証（ChannelToken）が要る。
+# 手順は nezumi0627/vyline（MIT）の調査結果を参考にしている。
+CTYPE_ALBUM_NOTICE = 16
+ALBUM_CHANNEL_ID = "1375220249"
+ALBUM_OBS = "https://obs-jp.line-apps.com"
+EP_CHANNEL = "/CH4"
+ALBUM_PAGE_SIZE = 100
+ALBUM_SIDS = {"a", "v"}              # 置き場: a = 写真, v = 動画
+ALBUM_VIDEO_MAX_BYTES = 500 * 1024 * 1024
 
 OP_NOTIFIED_READ_MESSAGE = 55       # 相手が既読にした（param1=チャット, param2=読んだ人, param3=メッセージID）
 OP_SEND_MESSAGE = 25
@@ -257,6 +268,52 @@ def parse_rich(meta):
             "images": images[:FLEX_MAX_IMAGES], "links": links}
 
 
+_ALBUM_ID_RE = re.compile(r"[0-9A-Za-z_.-]{1,128}")
+_MID_RE = re.compile(r"[a-zA-Z][0-9a-f]{32}")
+
+
+def parse_album_notice(meta):
+    """type=16 のアルバム通知の metadata → 表示・取得に使う値。アルバム以外は None。
+
+    {"name", "count", "video", "chat", "album_id", "cover_oid"}。読めない項目は None。
+    """
+    if meta.get("serviceType") != "AB":
+        return None
+    name = str(meta.get("albumName") or "").strip() or None
+    count = str(meta.get("mediaCount") or "").strip()
+    album_id = cover = None
+    cover_sid = "a"
+    try:
+        q = parse_qs(urlparse(str(meta.get("postEndUrl") or "")).query)
+        album_id = (q.get("albumId") or [None])[0]
+    except ValueError:
+        pass
+    try:
+        medias = json.loads(meta.get("previewMedias") or "[]")
+        if medias and isinstance(medias[0], dict):
+            cover = medias[0].get("mediaOid")
+            if medias[0].get("sid") in ALBUM_SIDS:
+                cover_sid = medias[0]["sid"]
+    except (ValueError, TypeError):
+        pass
+    ok = lambda v: v if isinstance(v, str) and _ALBUM_ID_RE.fullmatch(v) else None
+    chat = meta.get("chatId")
+    return {"name": name,
+            "count": int(count) if count.isdigit() else None,
+            "video": meta.get("contentType") == "V",
+            "chat": chat if isinstance(chat, str) and _MID_RE.fullmatch(chat) else None,
+            "album_id": ok(album_id), "cover_oid": ok(cover), "cover_sid": cover_sid}
+
+
+def album_label(album):
+    """アルバム通知の 1 行表示。"""
+    kind = "動画" if album.get("video") else "写真"
+    name = f"アルバム「{album['name']}」" if album.get("name") else "アルバム"
+    if album.get("count"):
+        return f"📷 {name}に{kind}{album['count']}枚"
+    return f"📷 {name}に{kind}を追加"
+
+
 def b64e(b):
     return base64.b64encode(b).decode()
 
@@ -280,6 +337,8 @@ class LineClient:
         self.my_name = ""
         self._tls = threading.local()
         self._lock = threading.Lock()
+        self._album_lock = threading.Lock()
+        self._album_token = None
         self._req_seq = 0
         self.revision = 0
         self.global_rev = 0
@@ -547,6 +606,10 @@ class LineClient:
             msg["flex"] = parse_flex(meta)
         if msg["ctype"] == CTYPE_RICH and isinstance(meta, dict):
             msg["rich"] = parse_rich(meta)
+        if msg["ctype"] == CTYPE_ALBUM_NOTICE and isinstance(meta, dict):
+            album = parse_album_notice(meta)
+            if album:
+                msg["album"] = album
         replace = meta.get("REPLACE") if isinstance(meta, dict) else None
         if m.get(20):
             try:
@@ -615,10 +678,11 @@ class LineClient:
         p = self.path.parent / "stickers" / f"{stkid}.png"
         return p if p.exists() and p.stat().st_size > 0 else None
 
-    def _download(self, url):
+    def _download(self, url, headers=None):
         if not isinstance(url, str) or not url.startswith("https://"):
             raise ValueError("https 以外の画像 URL は取得しません")
-        with self._http().get(url, timeout=(10, 30), stream=True) as r:
+        with self._http().get(url, headers=headers, timeout=(10, 30),
+                              stream=True) as r:
             r.raise_for_status()
             buf = bytearray()
             for chunk in r.iter_content(64 * 1024):
@@ -627,13 +691,15 @@ class LineClient:
                     raise ValueError(f"画像が大きすぎます (> {IMAGE_MAX_BYTES} bytes)")
         return bytes(buf)
 
-    def fetch_image(self, url, max_px, fallbacks=()):
+    def fetch_image(self, url, max_px, fallbacks=(), download=None):
         """画像を取得し、max_px 以内に縮小した PNG バイト列を返す（Flex・リッチメッセージ用）。
 
         Tk 標準の PhotoImage は JPEG を読めないので、Pillow で PNG に変換する。
         url で取れなければ fallbacks を順に試す。元データは ~/.pyline/images に
         url（先頭の候補）のハッシュ名でキャッシュする。
+        download を渡すと _download の代わりに使う（認証ヘッダーが要る画像用）。
         """
+        download = download or self._download
         path = self.image_file(url)
         if path is not None:
             raw = path.read_bytes()
@@ -641,7 +707,7 @@ class LineClient:
             raw, last = None, None
             for u in (url, *fallbacks):
                 try:
-                    raw = self._download(u)
+                    raw = download(u)
                     break
                 except Exception as e:
                     last = e
@@ -661,8 +727,121 @@ class LineClient:
             im.save(out, "PNG")
         return out.getvalue()
 
+    # -- アルバム -------------------------------------------------------
+    def album_token(self, renew=False):
+        """Album チャネルの通行証（ChannelToken）。メモリにだけ持つ。
+
+        issueChannelToken のみ使い、チャネルの承認（approve…）はしない。
+        """
+        with self._album_lock:
+            if renew or not self._album_token:
+                res = self._post(HOST_GW + EP_CHANNEL, "issueChannelToken",
+                                 [T.str(1, ALBUM_CHANNEL_ID)])
+                tok = (res or {}).get(5) or (res or {}).get(1)
+                if not isinstance(tok, str) or not tok:
+                    raise TransportError("アルバムの通行証を取得できませんでした")
+                self._album_token = tok
+                self.log("アルバムの通行証を取得しました")
+            return self._album_token
+
+    def _album_request(self, method, url, headers, **kw):
+        """通行証を付けて送る。401/403 なら通行証を 1 回だけ取り直して再試行。"""
+        base = {"User-Agent": USER_AGENT, "X-Line-Application": X_LINE_APP,
+                "x-lal": "ja_JP"}
+        for renew in (False, True):
+            h = {**base, **headers, "X-Line-ChannelToken": self.album_token(renew)}
+            r = self._http().request(method, url, headers=h, timeout=(10, 30), **kw)
+            if r.status_code not in (401, 403) and r.headers.get("x-lc") not in ("401", "403"):
+                return r
+        raise TransportError(f"アルバム: HTTP {r.status_code} (x-lc={r.headers.get('x-lc')})")
+
+    def album_photos(self, chat, album_id, cursor=""):
+        """アルバムの写真一覧 1 ページ → ([{oid, video, w, h}], 次の cursor か None)。"""
+        url = (f"{HOST_GW}/ext/album/api/v6/albums/{quote(str(album_id), safe='')}/photos")
+        params = {"cursor": cursor or "", "pageSize": ALBUM_PAGE_SIZE,
+                  "orderBy": "createTimeDesc", "include": "album,countLimits",
+                  "filterType": "all"}
+        r = self._album_request("POST", url, {
+            "x-lhm": "GET", "accept": "application/json",
+            "content-type": "application/json; charset=UTF-8",
+            "X-Line-Mid": self.mid, "X-Line-Chat-Id": chat}, params=params, data=b"")
+        r.raise_for_status()
+        j = r.json()
+        if j.get("code") not in (None, 0):
+            raise TransportError(f"アルバム一覧: code={j.get('code')}")
+        res = j.get("result") or {}
+        photos = []
+        for ph in res.get("photos") or []:
+            obs = ph.get("obsResourceId") or {}
+            oid = obs.get("oid")
+            video = str(ph.get("resourceType", "")).upper() == "VIDEO"
+            sid = obs.get("sid") if obs.get("sid") in ALBUM_SIDS else ("v" if video else "a")
+            if isinstance(oid, str) and _ALBUM_ID_RE.fullmatch(oid):
+                photos.append({"oid": oid, "sid": sid, "video": video,
+                               "w": ph.get("width"), "h": ph.get("height")})
+        nxt = res.get("nextCursor") if res.get("hasMore") else None
+        return photos, (nxt or None)
+
+    @staticmethod
+    def album_image_url(oid, sid="a"):
+        """写真は m1200 の画像、動画は m1200 がサムネイル（JPEG）。"""
+        sid = sid if sid in ALBUM_SIDS else "a"
+        return f"{ALBUM_OBS}/r/album/{sid}/{quote(oid, safe='')}/m1200"
+
+    def album_video_file(self, chat, album_id, oid):
+        """アルバムの動画（mp4）をキャッシュに保存して Path を返す（取得済みならそのまま）。"""
+        if not _ALBUM_ID_RE.fullmatch(oid):
+            raise ValueError("不正な動画 ID")
+        path = self.path.parent / "album_videos" / f"{oid}.mp4"
+        if path.exists() and path.stat().st_size > 0:
+            return path
+        r = self._album_request("GET", f"{ALBUM_OBS}/r/album/v/{quote(oid, safe='')}",
+                                {"X-Line-Mid": chat, "X-Line-Album": str(album_id)},
+                                stream=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".part")
+        size = 0
+        with r, open(tmp, "wb") as f:
+            r.raise_for_status()
+            for chunk in r.iter_content(256 * 1024):
+                size += len(chunk)
+                if size > ALBUM_VIDEO_MAX_BYTES:
+                    raise ValueError("動画が大きすぎます")
+                f.write(chunk)
+        if size == 0:
+            tmp.unlink(missing_ok=True)
+            raise TransportError("アルバムの動画が空でした")
+        tmp.replace(path)
+        return path
+
+    def fetch_album_image(self, chat, album_id, oid, max_px, sid="a"):
+        """アルバムの写真（m1200）を取得し、max_px 以内の PNG を返す。原寸はキャッシュに残る。
+
+        動画（sid="v"）はサムネイルの画像を返す。
+        """
+        headers = {"X-Line-Mid": chat, "X-Line-Album": str(album_id)}
+
+        def download(url):
+            r = self._album_request("GET", url, headers, stream=True)
+            with r:
+                r.raise_for_status()
+                buf = bytearray()
+                for chunk in r.iter_content(64 * 1024):
+                    buf += chunk
+                    if len(buf) > IMAGE_MAX_BYTES:
+                        raise ValueError("画像が大きすぎます")
+            if not buf:
+                raise TransportError("アルバムの画像が空でした")
+            return bytes(buf)
+        return self.fetch_image(self.album_image_url(oid, sid), max_px,
+                                download=download)
+
     @staticmethod
     def display_text(msg):
+        if msg.get("album"):
+            return album_label(msg["album"])
+        if msg["ctype"] == CTYPE_ALBUM_NOTICE and msg.get("text"):
+            return f"[お知らせ] {msg['text']}"
         if msg["ctype"] in CONTENT_LABELS:
             return CONTENT_LABELS[msg["ctype"]]
         if msg.get("decrypt_error"):
