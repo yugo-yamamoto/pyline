@@ -217,7 +217,10 @@ class App:
             r.bind_all(seq, lambda e: self.zoom(-1))
         for seq in ("<Control-0>", "<Control-KP_0>"):
             r.bind_all(seq, lambda e: self.zoom(0))
-        for seq in ("<Control-r>", "<Control-R>"):
+        # ブラウザのリロードと同じく Ctrl+R / F5 で一覧を更新、既読は Ctrl+M（Mark）
+        for seq in ("<Control-r>", "<Control-R>", "<F5>"):
+            r.bind_all(seq, lambda e: (self._reload_shortcut(), "break")[1])
+        for seq in ("<Control-m>", "<Control-M>"):
             r.bind_all(seq, lambda e: (self.mark_read(), "break")[1])
         r.bind_all("<Control-MouseWheel>",
                    lambda e: self.zoom(+1 if e.delta > 0 else -1))
@@ -457,6 +460,7 @@ class App:
         self.zoom_in_btn = ring.inner
         ring = self._focus_ring(top, lambda p: ttk.Button(p, text="一覧を更新",
                                                           command=self.reload_chats))
+        ring.inner.configure(text="一覧を更新 (Ctrl+R)")
         ring.pack(side="right", padx=4)
         self.reload_btn = ring.inner
         self.poll_label = ttk.Label(top, text="", foreground="#888")
@@ -493,9 +497,9 @@ class App:
         self.chat_title = ttk.Label(head, text="トークを選択してください",
                                     font=self.fonts["title"])
         self.chat_title.pack(side="left", fill="x", expand=True)
-        # 既読はこのボタン（か Ctrl+R）を押したときだけ送る。開いただけでは送らない
+        # 既読はこのボタン（か Ctrl+M）を押したときだけ送る。開いただけでは送らない
         read_ring = self._focus_ring(
-            head, lambda p: ttk.Button(p, text="既読にする (Ctrl+R)", command=self.mark_read))
+            head, lambda p: ttk.Button(p, text="既読にする (Ctrl+M)", command=self.mark_read))
         read_ring.pack(side="right")
         self.read_btn = read_ring.inner
         self.read_btn.configure(state="disabled")
@@ -546,6 +550,11 @@ class App:
         mf.pack(fill="both", expand=True)
         pane.add(right, weight=3)
         return f
+
+    def _reload_shortcut(self):
+        """Ctrl+R / F5: ログイン後のメイン画面でだけ一覧を更新する。"""
+        if self.main_frame.winfo_ismapped():
+            self.reload_chats()
 
     def reload_chats(self):
         self.log("友だち・グループ一覧を取得中…")
