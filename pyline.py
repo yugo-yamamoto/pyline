@@ -1351,6 +1351,7 @@ class App:
             return
         self.polling = False
         self.client.logout_local()
+        self.log("ログアウトしました（このPCのトークンを削除）")
         self.messages.clear()
         self.loaded.clear()
         self.current = None
