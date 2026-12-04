@@ -462,8 +462,13 @@ class LineClient:
         return self._post(HOST_GW + EP_TALK, method, list(fields))
 
     def _sq(self, path, method, fields, token=None, extra=None, timeout=30):
-        return self._post(HOST_AUTH + path, method, fields, token=token,
-                          extra=extra, timeout=timeout)
+        """ログイン系の呼び出し。どこで時間がかかったか分かるよう、所要時間をログに出す。"""
+        t0 = time.monotonic()
+        try:
+            return self._post(HOST_AUTH + path, method, fields, token=token,
+                              extra=extra, timeout=timeout)
+        finally:
+            self.log(f"ログイン: {method} {time.monotonic() - t0:.1f} 秒")
 
     # -- ログイン -----------------------------------------------------------
     def login_qr(self, on_qr, on_pin, on_status):
