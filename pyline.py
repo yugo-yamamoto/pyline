@@ -44,6 +44,9 @@ FONT_ROLES = {"body": (10, "normal"), "small": (8, "normal"), "log": (9, "normal
 POLL_INTERVAL = 5          # 秒。短くしすぎるとアカウント制限のリスクがある
 STICKER_MAX_PX = 140       # スタンプの最大表示サイズ（100% 基準）
 FLEX_IMAGE_MAX_PX = 240    # Flex 内の画像の最大表示サイズ（100% 基準）
+INPUT_LINES_DEFAULT = 3    # 入力欄の高さ（行数）。境目のドラッグか Ctrl+Shift+↑↓ で変えられる
+INPUT_LINES_MIN, INPUT_LINES_MAX = 1, 20
+MSG_MIN_LINES = 4          # 入力欄を大きくしても、トーク表示欄はこの行数分は残す
 ALBUM_THUMB_PX = 160       # アルバム一覧のサムネイルの大きさ（100% 基準）
 ALBUM_WORKERS = 4          # アルバム一覧でサムネイルを同時に取得する数
 # フォーカスのある欄を示す枠（Text/Listbox は highlight*、ttk 部品は枠 Frame の背景色で表す）
@@ -182,7 +185,8 @@ class App:
             SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
             SETTINGS_PATH.write_text(json.dumps({
                 "font_size": self.font_size,
-                "log_open": getattr(self, "log_open", True)}))
+                "log_open": getattr(self, "log_open", True),
+                "input_lines": getattr(self, "input_lines", INPUT_LINES_DEFAULT)}))
         except Exception as e:
             self.log(f"設定を保存できません: {e}")
 
@@ -565,10 +569,25 @@ class App:
         ttk.Label(right, text="Enter で改行 ／ Tab で送信ボタンへ → Enter か Space で送信",
                   foreground="#888").pack(side="bottom", anchor="e")
         inp = ttk.Frame(right)
-        inp.pack(side="bottom", fill="x", pady=(self.px(4), 0))
+        inp.pack(side="bottom", fill="x", pady=(self.px(2), 0))
+        # 入力欄の上の境目。上下にドラッグすると入力欄の高さ（行数）が変わる
+        grip = tk.Frame(right, height=self.px(8), cursor="sb_v_double_arrow", bg="#c8c8c8",
+                        takefocus=0)
+        grip.pack(side="bottom", fill="x", pady=(self.px(4), 0))
+        grip.bind("<ButtonPress-1>", self._grip_press)
+        grip.bind("<B1-Motion>", self._grip_drag)
+        grip.bind("<ButtonRelease-1>", lambda e: self._save_settings())
+        try:
+            n = int(json.loads(SETTINGS_PATH.read_text()).get("input_lines", INPUT_LINES_DEFAULT))
+        except Exception:
+            n = INPUT_LINES_DEFAULT
+        self.input_lines = max(INPUT_LINES_MIN, min(INPUT_LINES_MAX, n))
         # Enter は Text 標準のまま改行（送信はしない）
-        self.input = tk.Text(inp, height=3, width=20, wrap="word", font=self.fonts["body"],
-                             **self._focus_hl())
+        self.input = tk.Text(inp, height=self.input_lines, width=20, wrap="word",
+                             font=self.fonts["body"], **self._focus_hl())
+        for seq, d in (("<Control-Shift-Up>", +1), ("<Control-Shift-Down>", -1)):
+            self.input.bind(seq, lambda e, d=d: (self.set_input_lines(self.input_lines + d,
+                                                                       save=True), "break")[1])
         send_ring = self._focus_ring(inp, lambda p: ttk.Button(p, text="送信", command=self.send))
         # 送信ボタンを先に置く（入力欄が幅を取りすぎてボタンが隠れないように）
         send_ring.pack(side="right", fill="y", padx=(self.px(4), 0))
@@ -580,6 +599,30 @@ class App:
         mf.pack(fill="both", expand=True)
         pane.add(right, weight=3)
         return f
+
+    # ------------------------------------------------------------------ 入力欄の高さ
+    def set_input_lines(self, n, save=False):
+        n = max(INPUT_LINES_MIN, min(INPUT_LINES_MAX, n))
+        if n > self.input_lines and self.msg_text.winfo_ismapped():
+            # トーク表示欄が最低 MSG_MIN_LINES 行は残るように、増やせる行数を抑える
+            self.root.update_idletasks()
+            line = max(1, self.fonts["body"].metrics("linespace"))
+            room = (self.msg_text.winfo_height() - MSG_MIN_LINES * line) // line
+            n = max(self.input_lines, min(n, self.input_lines + max(0, room)))
+        if n != self.input_lines:
+            self.input_lines = n
+            self.input.configure(height=n)
+        if save:
+            self._save_settings()
+
+    def _grip_press(self, e):
+        self._grip_start = (e.y_root, self.input_lines)
+
+    def _grip_drag(self, e):
+        y0, n0 = getattr(self, "_grip_start", (e.y_root, self.input_lines))
+        line = max(1, self.fonts["body"].metrics("linespace"))
+        # 上へドラッグすると大きく（境目は入力欄の上にあるため）
+        self.set_input_lines(n0 + round((y0 - e.y_root) / line))
 
     def _reload_shortcut(self):
         """Ctrl+R / F5: ログイン後のメイン画面でだけ一覧を更新する。"""

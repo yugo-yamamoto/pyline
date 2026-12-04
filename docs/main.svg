@@ -87,6 +87,8 @@
   <text x="288" y="483">🖼 </text>
   <text x="308" y="483" fill="#0645ad" text-decoration="underline">アルバムを見る</text>
 
+  <!-- 入力欄の上の境目（ドラッグで入力欄の高さを変える） -->
+  <rect x="270" y="511" width="618" height="5" fill="#c8c8c8"/>
   <!-- 入力欄・送信 -->
   <rect x="270" y="518" width="530" height="60" class="ring"/>
   <rect x="272" y="520" width="526" height="56" fill="#fff"/>
