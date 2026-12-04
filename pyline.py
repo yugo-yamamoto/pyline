@@ -104,6 +104,8 @@ class App:
             self.log_toggle_btn, self.copy_btn, self.clear_btn, self.log_text,
         ]
         self._bind_tab_traversal(self.input, self.msg_text, self.log_text)
+        for w in (self.input, self.filter_entry):
+            w.bind("<FocusIn>", lambda e: self.sync_ime_font(e.widget), add="+")
         for seq, d in (("<Tab>", +1), ("<Shift-Tab>", -1), ("<ISO_Left_Tab>", -1)):
             try:
                 root.bind_all(seq, lambda e, d=d: self._focus_step(e.widget, d))
@@ -194,6 +196,32 @@ class App:
             self.size_label.configure(text=f"{self.font_size}pt")
         if hasattr(self, "msg_text"):
             self.render_messages()     # LINE 絵文字を新しい文字サイズで作り直す
+        if hasattr(self, "input"):
+            self.sync_ime_font()       # 入力中の欄なら IME の変換中の文字も合わせる
+
+    def _ime_font_of(self, w):
+        """IME のフォントを合わせる欄なら、その欄のフォントを返す。"""
+        if w is getattr(self, "input", None):
+            return self.fonts["body"]
+        if w is getattr(self, "filter_entry", None):
+            return tkfont.nametofont("TkTextFont")
+        return None
+
+    def sync_ime_font(self, w=None):
+        """フォーカスのある入力欄の文字サイズを IME の変換中の文字にも反映する。"""
+        w = w or self.root.focus_get()
+        font = self._ime_font_of(w)
+        if font is None:
+            return
+        try:
+            ok = set_ime_font(w, font)
+        except Exception as e:
+            ok, err = False, e
+        else:
+            err = None
+        if not ok and sys.platform == "win32" and not getattr(self, "_ime_warned", False):
+            self._ime_warned = True
+            self.log(f"IME の文字サイズを設定できませんでした{f': {err}' if err else ''}")
 
     def zoom(self, delta):
         """delta=+1/-1 で拡大縮小、0 で既定サイズに戻す。"""
@@ -1230,6 +1258,62 @@ def system_dpi(root):
         except Exception:
             pass
     return root.winfo_fpixels("1i")
+
+
+_IME = None
+
+
+def set_ime_font(widget, font):
+    """IME の変換中の文字のフォントを font に合わせる（Windows のみ）。
+
+    Tk 8.6 は変換中のフォントを設定しないため、文字を大きくしても変換中だけ
+    OS 既定の小さい文字になる。Windows でフォーカスを持つウィンドウの IME に直接指定する。
+    成功したら True。
+    """
+    global _IME
+    if sys.platform != "win32":
+        return False
+    import ctypes
+    from ctypes import wintypes
+    if _IME is None:
+        class LOGFONTW(ctypes.Structure):
+            _fields_ = [("lfHeight", wintypes.LONG), ("lfWidth", wintypes.LONG),
+                        ("lfEscapement", wintypes.LONG), ("lfOrientation", wintypes.LONG),
+                        ("lfWeight", wintypes.LONG), ("lfItalic", wintypes.BYTE),
+                        ("lfUnderline", wintypes.BYTE), ("lfStrikeOut", wintypes.BYTE),
+                        ("lfCharSet", wintypes.BYTE), ("lfOutPrecision", wintypes.BYTE),
+                        ("lfClipPrecision", wintypes.BYTE), ("lfQuality", wintypes.BYTE),
+                        ("lfPitchAndFamily", wintypes.BYTE), ("lfFaceName", wintypes.WCHAR * 32)]
+        imm, user32 = ctypes.windll.imm32, ctypes.windll.user32
+        user32.GetFocus.restype = wintypes.HWND
+        imm.ImmGetContext.argtypes = [wintypes.HWND]
+        imm.ImmGetContext.restype = wintypes.HANDLE
+        imm.ImmSetCompositionFontW.argtypes = [wintypes.HANDLE, ctypes.POINTER(LOGFONTW)]
+        imm.ImmSetCompositionFontW.restype = wintypes.BOOL
+        imm.ImmReleaseContext.argtypes = [wintypes.HWND, wintypes.HANDLE]
+        _IME = (imm, user32, LOGFONTW)
+    imm, user32, LOGFONTW = _IME
+    hwnd = user32.GetFocus()
+    if not hwnd:                                  # まだ OS のフォーカスが来ていないとき
+        try:
+            hwnd = int(widget.winfo_toplevel().wm_frame(), 16)
+        except (tk.TclError, ValueError):
+            return False
+    himc = imm.ImmGetContext(hwnd)
+    if not himc:
+        return False
+    try:
+        a = font.actual()
+        size = a["size"]
+        px = abs(size) if size < 0 else round(widget.winfo_fpixels(f"{size}p"))
+        lf = LOGFONTW()
+        lf.lfHeight = -max(1, px)                 # 負の値 = 文字の高さ（ピクセル）
+        lf.lfWeight = 700 if a.get("weight") == "bold" else 400
+        lf.lfCharSet = 128                        # SHIFTJIS_CHARSET
+        lf.lfFaceName = str(a["family"])[:31]
+        return bool(imm.ImmSetCompositionFontW(himc, ctypes.byref(lf)))
+    finally:
+        imm.ImmReleaseContext(hwnd, himc)
 
 
 class AlbumWindow:
