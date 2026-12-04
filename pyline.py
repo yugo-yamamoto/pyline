@@ -43,6 +43,7 @@ FONT_ROLES = {"body": (10, "normal"), "small": (8, "normal"), "log": (9, "normal
               "title": (12, "bold"), "heading": (13, "normal"), "pin": (28, "bold")}
 POLL_INTERVAL = 5          # 秒。短くしすぎるとアカウント制限のリスクがある
 STICKER_MAX_PX = 140       # スタンプの最大表示サイズ（100% 基準）
+QR_EXPIRE_MS = 120_000     # QR コードの有効時間（LINE の画面の「約2分」）
 FLEX_IMAGE_MAX_PX = 240    # Flex 内の画像の最大表示サイズ（100% 基準）
 INPUT_LINES_DEFAULT = 3    # 入力欄の高さ（行数）。境目のドラッグか Ctrl+Shift+↑↓ で変えられる
 INPUT_LINES_MIN, INPUT_LINES_MAX = 1, 20
@@ -388,8 +389,7 @@ class App:
                                    highlightthickness=1, highlightbackground="#ccc")
         self.qr_canvas.pack()
         self.pin_label = ttk.Label(f, text="", font=self.fonts["pin"],
-                                   foreground="#06c755")
-        self.pin_label.pack(pady=8)
+                                   foreground="#06c755")   # PIN が出たときだけ置く（空でも高さを取るため）
         self.login_status = ttk.Label(f, text="", wraplength=self.px(500))
         self.login_status.pack()
         self.retry_ring = self._focus_ring(
@@ -419,35 +419,75 @@ class App:
                                        fill="black", outline="")
 
     def start_qr_login(self):
+        """QR ログインを始める。表示中に「QR を作り直す」を押すと、新しい QR で始め直す。
+
+        前の QR の待ち（ロングポール）は止められないので、世代番号で古い結果を無視する。
+        """
+        self.qr_gen = gen = getattr(self, "qr_gen", 0) + 1
+        live = lambda: gen == self.qr_gen
         self.show_login()
         self.retry_ring.pack_forget()
         self.pin_label.configure(text="")
+        self.pin_label.pack_forget()
         self.qr_canvas.delete("all")
         self.login_status.configure(text="QR コードを準備中…")
 
+        def shown(url):
+            if not live():
+                return
+            self.draw_qr(url)
+            self.login_status.configure(
+                text="LINE アプリ → ホーム → 右上の QR リーダーで読み取り（約2分で失効）")
+            self.retry_ring.pack(pady=8)          # 作り直しはいつでもできる
+            self.root.after(QR_EXPIRE_MS, expired)
+
+        def expired():
+            if live() and not self.pin_label.cget("text") \
+                    and self.login_frame.winfo_ismapped():
+                self.log("QR コードの期限が切れました")
+                self.login_status.configure(
+                    text="QR コードの期限が切れました。「QR を作り直す」を押してください")
+
         def on_qr(url):
-            self.log("QR コードを表示しました。スマホで読み取ってください")
-            self.ui(self.draw_qr, url)
-            self.ui(self.login_status.configure,
-                    {"text": "LINE アプリ → ホーム → 右上の QR リーダーで読み取り（約2分で失効）"})
+            if live():
+                self.log("QR コードを表示しました。スマホで読み取ってください")
+                self.ui(shown, url)
+
+        def show_pin(pin):
+            if live():
+                self.pin_label.configure(text=f"PIN: {pin}")
+                self.pin_label.pack(pady=8, before=self.login_status)
 
         def on_pin(pin):
-            self.ui(self.pin_label.configure, {"text": f"PIN: {pin}"})
-            self.ui(self.login_status.configure,
-                    {"text": "スマホに表示された入力欄にこの PIN を入力してください"})
+            if live():
+                self.ui(show_pin, pin)
+                self.ui(self.login_status.configure,
+                        {"text": "スマホに表示された入力欄にこの PIN を入力してください"})
 
         def on_status(s):
-            self.ui(self.login_status.configure, {"text": s})
+            if live():
+                self.ui(self.login_status.configure, {"text": s})
 
         def work():
-            self.client.login_qr(on_qr, on_pin, on_status)
-            return self.client.verify()
+            try:
+                self.client.login_qr(on_qr, on_pin, on_status)
+            except Exception:
+                if not live():
+                    return None              # 作り直した後の古い QR の失敗は無視する
+                raise
+            return self.client.verify() if live() else None
+
+        def ok(name):
+            if live() and name is not None:
+                self.on_logged_in(name)
 
         def err(e):
+            if not live():
+                return
             self.login_status.configure(text=f"ログインできませんでした: {e}")
             self.retry_ring.pack(pady=8)
 
-        self.bg(work, self.on_logged_in, err)
+        self.bg(work, ok, err)
 
     # ------------------------------------------------------------------ 起動
     def start(self):
