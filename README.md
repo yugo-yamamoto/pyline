@@ -60,6 +60,10 @@ LINE の PC 版（DESKTOPWIN）と同じ「サブ端末」としてログイン�
 
 pip install や仮想環境の準備は要りません。必要なライブラリは `uv` が自動で入れます。
 
+デスクトップのショートカットは、Windows で `make_shortcut.bat` をダブルクリックすると作れます
+（`\\wsl.localhost\...` に置いたままで実行できます。既にあれば作り直します）。
+PyLine 本体は Windows 以外でも動くように、ショートカットを作る処理は本体に入れず、このバッチだけに分けています。
+
 > [!TIP]
 > WSL の中の Python で直接起動すると、日本語が `\uXXXX` のように表示されてしまいます
 > （WSL 側の Tk が日本語フォントの描画に対応していないため）。WSL からは必ず `./run.sh` を使ってください。
@@ -175,6 +179,7 @@ pip install や仮想環境の準備は要りません。必要なライブラ�
 | `line_api.py` | LINE との通信（ログイン・送受信・暗号化・受信の確認・画像やアルバムの取得） |
 | `thrift_compact.py` | LINE の通信形式（Thrift TCompact）の読み書き |
 | `run.sh` | WSL から Windows 側の uv で起動するスクリプト |
+| `make_shortcut.bat` | Windows のデスクトップに PyLine のショートカットを作るバッチ（Windows 専用） |
 | `pyline.ico` | アイコン |
 | `docs/*.svg` | この README の図 |
 

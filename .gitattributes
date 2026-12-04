@@ -1,0 +1,2 @@
+# Windows のコマンドプロンプトは日本語のバッチを CP932 で読むので、作業ツリーでは CP932・CRLF にする
+*.bat text eol=crlf working-tree-encoding=CP932
