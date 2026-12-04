@@ -58,6 +58,7 @@ LINE の PC 版（DESKTOPWIN）と同じ「サブ端末」としてログイン�
 | デスクトップのショートカット | `PyLine` アイコンをダブルクリック（黒い画面は出ません） |
 | WSL から | `./run.sh`（Windows 側の uv で起動します） |
 | Windows のターミナルから | `uv run pyline.py` |
+| Linux（Ubuntu など）から | `uv run --python /usr/bin/python3 pyline.py`（下の注意を参照） |
 
 pip install や仮想環境の準備は要りません。必要なライブラリは `uv` が自動で入れます。
 
@@ -65,9 +66,19 @@ pip install や仮想環境の準備は要りません。必要なライブラ�
 （`\\wsl.localhost\...` に置いたままで実行できます。既にあれば作り直します）。
 PyLine 本体は Windows 以外でも動くように、ショートカットを作る処理は本体に入れず、このバッチだけに分けています。
 
-> [!TIP]
-> WSL の中の Python で直接起動すると、日本語が `\uXXXX` のように表示されてしまいます
-> （WSL 側の Tk が日本語フォントの描画に対応していないため）。WSL からは必ず `./run.sh` を使ってください。
+> [!IMPORTANT]
+> **Linux では、uv が入れる Python ではなく OS の Python を使ってください。**
+> uv が配布している Linux 版の Python（[python-build-standalone](https://github.com/astral-sh/python-build-standalone)）の Tk は、
+> 文字をなめらかに描く Xft なしでビルドされているため、日本語が `\uXXXX` のように表示されてしまいます。
+> Python や Tk のバージョンを変えても同じです（開発元の Issue [#740](https://github.com/astral-sh/python-build-standalone/issues/740) で未解決）。
+> Ubuntu の Tk は Xft 対応なので、次のようにすれば日本語が表示されます。`uv run` のままなので、ライブラリは今までどおり自動で入ります。
+>
+> ```bash
+> sudo apt install python3-tk fonts-noto-cjk   # 1 回だけ
+> uv run --python /usr/bin/python3 pyline.py
+> ```
+>
+> WSL では、Windows 側の uv で起動する `./run.sh` も使えます（Windows のフォントでそのまま表示されます）。
 
 ## ログイン
 
