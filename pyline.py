@@ -555,6 +555,10 @@ class App:
         t.tag_configure("sticker_other", lmargin1=self.px(4), spacing3=self.px(8))
         t.tag_configure("sticker_me", lmargin1=self.px(4), spacing3=self.px(8))
         t.tag_configure("link", foreground="#0645ad", underline=True)
+        # 選択範囲を吹き出しの背景色より優先する（しないと白地に白文字になって消える）。
+        # フォーカスが外れても選択が見えるよう、非アクティブ時の色も付ける
+        t.tag_raise("sel")
+        t.configure(inactiveselectbackground="#9cc3f5")
 
         # 下端から先に確保する。tkinter は後から pack した部品から縮めるので、
         # 入力欄を先に置けば、狭いときはメッセージ表示の方が縮む。
