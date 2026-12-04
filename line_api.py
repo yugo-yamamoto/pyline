@@ -8,6 +8,7 @@
 """
 import base64
 import hashlib
+import hmac
 import io
 import json
 import os
@@ -70,6 +71,9 @@ IMAGE_EXT = {"JPEG": "jpg", "PNG": "png", "GIF": "gif", "WEBP": "webp", "BMP": "
 # アルバムはトークとは別のサービスで、Album チャネルの通行証（ChannelToken）が要る。
 # 手順は nezumi0627/vyline（MIT）の調査結果を参考にしている。
 CTYPE_ALBUM_NOTICE = 16
+CTYPE_IMAGE = 1
+TALK_IMAGE_MAX_BYTES = 30 * 1024 * 1024   # トークの画像（原寸）の取得上限
+EP_OBS_TALK = "/oa/r/talk"                # トークの画像の置き場（メッセージと同じサーバーの /oa 配下）
 ALBUM_CHANNEL_ID = "1375220249"
 ALBUM_OBS = "https://obs-jp.line-apps.com"
 EP_CHANNEL = "/CH4"
@@ -303,6 +307,57 @@ def parse_album_notice(meta):
             "video": meta.get("contentType") == "V",
             "chat": chat if isinstance(chat, str) and _MID_RE.fullmatch(chat) else None,
             "album_id": ok(album_id), "cover_oid": ok(cover), "cover_sid": cover_sid}
+
+
+def hkdf_sha256(ikm, info, length):
+    """HKDF-SHA256（salt は 32 バイトの 0）。"""
+    prk = hmac.new(b"\x00" * 32, ikm, hashlib.sha256).digest()
+    out, prev, i = b"", b"", 1
+    while len(out) < length:
+        prev = hmac.new(prk, prev + info + bytes([i]), hashlib.sha256).digest()
+        out += prev
+        i += 1
+    return out[:length]
+
+
+def decrypt_file(data, key_material):
+    """暗号化されたトークの画像・ファイルを復号する。
+
+    keyMaterial から HKDF で 暗号鍵 32 / MAC 鍵 32 / nonce 12 バイトを作り、AES-CTR で復号する。
+    末尾 32 バイトが HMAC として正しければ取り除く。
+    """
+    t = hkdf_sha256(key_material, b"FileEncryption", 76)
+    enc_key, mac_key, nonce = t[:32], t[32:64], t[64:76]
+    body = data
+    if len(data) > 32:
+        mac = hmac.new(mac_key, data[:-32], hashlib.sha256).digest()
+        if hmac.compare_digest(mac, data[-32:]):
+            body = data[:-32]
+    d = Cipher(algorithms.AES(enc_key), modes.CTR(nonce + b"\x00" * 4)).decryptor()
+    return d.update(body) + d.finalize()
+
+
+def parse_talk_image(meta, msg_id, sealed):
+    """トークの画像（type=1）の取得方法。取得できないもの（送信取り消しなど）は None。
+
+    - 公式アカウントなど: metadata の DOWNLOAD_URL / PREVIEW_URL（https）
+    - 暗号化されたトーク: 送信者が記録した置き場（SID/OID）。復号の鍵は本文側の keyMaterial
+    - 暗号化されていないトーク: メッセージ ID の置き場
+    """
+    if str(meta.get("UNSENT", "")).lower() == "true":
+        return None
+    url = meta.get("DOWNLOAD_URL") or meta.get("PREVIEW_URL")
+    if isinstance(url, str) and url.startswith("https://"):
+        return {"kind": "url", "url": url}
+    oid, sid = meta.get("OID"), meta.get("SID")
+    if sealed:
+        if isinstance(oid, str) and isinstance(sid, str) \
+                and _ALBUM_ID_RE.fullmatch(oid) and _ALBUM_ID_RE.fullmatch(sid):
+            return {"kind": "sealed", "oid": oid, "sid": sid, "msg_id": msg_id}
+        return None
+    if isinstance(msg_id, str) and msg_id.isdigit():
+        return {"kind": "plain", "msg_id": msg_id}
+    return None
 
 
 def album_label(album):
@@ -610,12 +665,18 @@ class LineClient:
             album = parse_album_notice(meta)
             if album:
                 msg["album"] = album
+        if msg["ctype"] == CTYPE_IMAGE and isinstance(meta, dict):
+            img = parse_talk_image(meta, msg["id"], bool(m.get(20)))
+            if img:
+                msg["image"] = img
         replace = meta.get("REPLACE") if isinstance(meta, dict) else None
         if m.get(20):
             try:
                 payload = self.decrypt_payload(m)
                 msg["text"] = payload.get("text")
                 replace = payload.get("REPLACE", replace)
+                if msg.get("image") and payload.get("keyMaterial"):
+                    msg["image"]["key"] = payload["keyMaterial"]   # 暗号化された画像の鍵の素
             except Exception as e:
                 self.log(f"復号失敗 id={msg['id']}: {e}")
                 msg["text"] = None
@@ -726,6 +787,74 @@ class LineClient:
             out = io.BytesIO()
             im.save(out, "PNG")
         return out.getvalue()
+
+    # -- トークの画像 ---------------------------------------------------
+    def obs_token(self, renew=False):
+        """画像サーバー用の合い言葉。普段のトークンは PC 版では断られるので交換して使う。"""
+        with self._album_lock:
+            if renew or not getattr(self, "_obs_token", None):
+                tok = self.talk("acquireEncryptedAccessToken", [T.i32(2, 2)])
+                if not isinstance(tok, str) or not tok:
+                    raise TransportError("画像用の合い言葉を取得できませんでした")
+                self._obs_token = tok.split("\x1e")[-1]
+            return self._obs_token
+
+    @staticmethod
+    def talk_meta(msg_id):
+        """暗号化された画像を取ってよいことを示す X-Talk-Meta ヘッダーの値。
+
+        base64( json {"message": base64( TBinary の構造体 {4: メッセージID, 27: 空のリスト} )} )
+        """
+        mid = msg_id.encode()
+        inner = (b"\x0b\x00\x04" + struct.pack(">i", len(mid)) + mid     # 4: string
+                 + b"\x0f\x00\x1b\x0c" + struct.pack(">i", 0)            # 27: list<struct> 空
+                 + b"\x00")                                                # STOP
+        js = json.dumps({"message": base64.b64encode(inner).decode()})   # 区切りは ", " / ": "
+        return base64.b64encode(js.encode()).decode()
+
+    @staticmethod
+    def talk_image_url(img):
+        """キャッシュのキーにも使う、画像の URL。"""
+        if img["kind"] == "url":
+            return img["url"]
+        if img["kind"] == "sealed":
+            return f"{HOST_GW}{EP_OBS_TALK}/{img['sid']}/{img['oid']}"
+        return f"{HOST_GW}{EP_OBS_TALK}/m/{img['msg_id']}"
+
+    def fetch_talk_image(self, img, max_px):
+        """トークの画像を取得し、max_px 以内の PNG を返す。原寸（復号済み）はキャッシュに残る。"""
+        if img["kind"] == "url":
+            return self.fetch_image(img["url"], max_px)
+
+        def download(url):
+            for renew in (False, True):
+                h = {"User-Agent": USER_AGENT, "X-Line-Application": X_LINE_APP,
+                     "X-Line-Access": self.obs_token(renew), "X-Line-Mid": self.mid,
+                     "x-lal": "ja_JP", "X-LHM": "GET", "X-LPV": "1"}
+                if img["kind"] == "sealed":
+                    h["X-Talk-Meta"] = self.talk_meta(img["msg_id"])
+                with self._http().get(url, headers=h, timeout=(10, 60), stream=True) as r:
+                    lc = r.headers.get("x-lc")
+                    if r.status_code in (401, 403) or lc in ("401", "403"):
+                        continue                       # 合い言葉を取り直して 1 回だけ再試行
+                    r.raise_for_status()
+                    if lc and lc != "200":
+                        raise TransportError(f"画像: x-lc={lc}")
+                    buf = bytearray()
+                    for chunk in r.iter_content(256 * 1024):
+                        buf += chunk
+                        if len(buf) > TALK_IMAGE_MAX_BYTES:
+                            raise ValueError("画像が大きすぎます")
+                if not buf:
+                    raise TransportError("画像が空でした")
+                data = bytes(buf)
+                if img["kind"] == "sealed":
+                    if not img.get("key"):
+                        raise TransportError("画像の鍵がありません（復号できないメッセージ）")
+                    data = decrypt_file(data, base64.b64decode(img["key"]))
+                return data
+            raise TransportError("画像: 権限がありません (403)")
+        return self.fetch_image(self.talk_image_url(img), max_px, download=download)
 
     # -- アルバム -------------------------------------------------------
     def album_token(self, renew=False):

@@ -882,6 +882,13 @@ class App:
             if m.get("album"):
                 self._render_album(t, m["album"], mine)
                 continue
+            if m.get("image"):
+                img = self.talk_image(m["image"])
+                if img is not None:
+                    url = LineClient.talk_image_url(m["image"])
+                    self._insert_image(t, img, mine,
+                                       lambda u=url: self.client.image_file(u))
+                    continue                 # 取得中・取得失敗は下で「[画像]」と出す
             img = self.sticker_image(m.get("sticker_id"))
             if img is not None:
                 sid = m["sticker_id"]
@@ -1109,6 +1116,13 @@ class App:
         return self.remote_image(f"stk:{stkid}",
                                  lambda: self.client.fetch_sticker(stkid),
                                  subsample_to=self.px(STICKER_MAX_PX))
+
+    def talk_image(self, image):
+        """トークに送られた画像（暗号化されたものは復号して）を表示サイズに縮めて返す。"""
+        size = self.px(FLEX_IMAGE_MAX_PX)
+        return self.remote_image(
+            f"timg:{LineClient.talk_image_url(image)}:{size}",
+            lambda: self.client.fetch_talk_image(image, size))
 
     def flex_image(self, url, fallbacks=()):
         limit = self.px(FLEX_IMAGE_MAX_PX)
