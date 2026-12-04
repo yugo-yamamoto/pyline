@@ -107,8 +107,8 @@ class App:
             self.log_toggle_btn, self.copy_btn, self.clear_btn, self.log_text,
         ]
         self._bind_tab_traversal(self.input, self.msg_text, self.log_text)
-        for w in (self.input, self.filter_entry):
-            w.bind("<FocusIn>", lambda e: self.sync_ime_font(e.widget), add="+")
+        # フォーカスが移るたびに、文字を打つ欄なら IME を有効に（＋変換中の文字の大きさ）、それ以外は止める
+        root.bind_all("<FocusIn>", self._on_focus_ime, add="+")
         for seq, d in (("<Tab>", +1), ("<Shift-Tab>", -1), ("<ISO_Left_Tab>", -1)):
             try:
                 root.bind_all(seq, lambda e, d=d: self._focus_step(e.widget, d))
@@ -139,6 +139,10 @@ class App:
         w.pack(fill="both", expand=True, padx=self.px(FOCUS_PX), pady=self.px(FOCUS_PX))
         w.bind("<FocusIn>", lambda e: ring.configure(bg=FOCUS_COLOR), add="+")
         w.bind("<FocusOut>", lambda e: ring.configure(bg=normal), add="+")
+        if isinstance(w, ttk.Button):
+            # IME がオンのままだとスペースキーが全角スペース（U+3000）として届くので、それでも押せるように
+            w.bind("<KeyPress>", lambda e: (w.invoke(), "break")[1] if e.char == "\u3000" else None,
+                   add="+")
         ring.inner = w
         return ring
 
@@ -210,6 +214,29 @@ class App:
         if w is getattr(self, "filter_entry", None):
             return tkfont.nametofont("TkTextFont")
         return None
+
+    @staticmethod
+    def _accepts_text(w):
+        """文字を打てる欄か（Entry、または編集できる Text）。"""
+        if isinstance(w, (tk.Entry, ttk.Entry)):
+            return str(w.cget("state")) != "disabled"
+        if isinstance(w, tk.Text):
+            return str(w.cget("state")) == "normal"
+        return False
+
+    def _on_focus_ime(self, e):
+        w = e.widget
+        if not isinstance(w, tk.Misc) or sys.platform != "win32":
+            return
+        typing = self._accepts_text(w)
+        try:
+            set_ime_enabled(w, typing)
+        except Exception as ex:
+            if not getattr(self, "_ime_warned", False):
+                self._ime_warned = True
+                self.log(f"IME を切り替えられませんでした: {ex}")
+        if typing:
+            self.sync_ime_font(w)
 
     def sync_ime_font(self, w=None):
         """フォーカスのある入力欄の文字サイズを IME の変換中の文字にも反映する。"""
@@ -1317,9 +1344,61 @@ def set_ime_font(widget, font):
     OS 既定の小さい文字になる。Windows でフォーカスを持つウィンドウの IME に直接指定する。
     成功したら True。
     """
-    global _IME
     if sys.platform != "win32":
         return False
+    import ctypes
+    imm, user32, LOGFONTW = _ime_api()
+    hwnd = _ime_hwnd(widget)
+    if not hwnd:
+        return False
+    himc = imm.ImmGetContext(hwnd)
+    if not himc:
+        return False                              # IME が無効にされている部品
+    try:
+        a = font.actual()
+        size = a["size"]
+        px = abs(size) if size < 0 else round(widget.winfo_fpixels(f"{size}p"))
+        lf = LOGFONTW()
+        lf.lfHeight = -max(1, px)                 # 負の値 = 文字の高さ（ピクセル）
+        lf.lfWeight = 700 if a.get("weight") == "bold" else 400
+        lf.lfCharSet = 128                        # SHIFTJIS_CHARSET
+        lf.lfFaceName = str(a["family"])[:31]
+        return bool(imm.ImmSetCompositionFontW(himc, ctypes.byref(lf)))
+    finally:
+        imm.ImmReleaseContext(hwnd, himc)
+
+
+def set_ime_enabled(widget, on):
+    """文字を打たない部品にフォーカスがあるときは IME を止める（Windows のみ。ブラウザと同じ動き）。
+
+    Tk はウィンドウ全体で 1 つの IME を使うので、ボタンにフォーカスがあっても IME がオンのままになり、
+    スペースキーが全角スペースの入力として IME に取られてボタンが押せない。
+    止めるときは IME の割り当てを外すだけで、オン/オフの状態は既定のコンテキストに残る。
+    """
+    if sys.platform != "win32":
+        return False
+    imm, _user32, _ = _ime_api()
+    hwnd = _ime_hwnd(widget)
+    if not hwnd:
+        return False
+    IACE_DEFAULT = 0x10
+    return bool(imm.ImmAssociateContextEx(hwnd, None, IACE_DEFAULT if on else 0))
+
+
+def _ime_hwnd(widget):
+    """IME の対象になる、Windows 上でフォーカスを持つウィンドウ。"""
+    _imm, user32, _ = _ime_api()
+    hwnd = user32.GetFocus()
+    if not hwnd:                                  # まだ OS のフォーカスが来ていないとき
+        try:
+            hwnd = int(widget.winfo_toplevel().wm_frame(), 16)
+        except (tk.TclError, ValueError):
+            return None
+    return hwnd
+
+
+def _ime_api():
+    global _IME
     import ctypes
     from ctypes import wintypes
     if _IME is None:
@@ -1338,29 +1417,10 @@ def set_ime_font(widget, font):
         imm.ImmSetCompositionFontW.argtypes = [wintypes.HANDLE, ctypes.POINTER(LOGFONTW)]
         imm.ImmSetCompositionFontW.restype = wintypes.BOOL
         imm.ImmReleaseContext.argtypes = [wintypes.HWND, wintypes.HANDLE]
+        imm.ImmAssociateContextEx.argtypes = [wintypes.HWND, wintypes.HANDLE, wintypes.DWORD]
+        imm.ImmAssociateContextEx.restype = wintypes.BOOL
         _IME = (imm, user32, LOGFONTW)
-    imm, user32, LOGFONTW = _IME
-    hwnd = user32.GetFocus()
-    if not hwnd:                                  # まだ OS のフォーカスが来ていないとき
-        try:
-            hwnd = int(widget.winfo_toplevel().wm_frame(), 16)
-        except (tk.TclError, ValueError):
-            return False
-    himc = imm.ImmGetContext(hwnd)
-    if not himc:
-        return False
-    try:
-        a = font.actual()
-        size = a["size"]
-        px = abs(size) if size < 0 else round(widget.winfo_fpixels(f"{size}p"))
-        lf = LOGFONTW()
-        lf.lfHeight = -max(1, px)                 # 負の値 = 文字の高さ（ピクセル）
-        lf.lfWeight = 700 if a.get("weight") == "bold" else 400
-        lf.lfCharSet = 128                        # SHIFTJIS_CHARSET
-        lf.lfFaceName = str(a["family"])[:31]
-        return bool(imm.ImmSetCompositionFontW(himc, ctypes.byref(lf)))
-    finally:
-        imm.ImmReleaseContext(hwnd, himc)
+    return _IME
 
 
 class AlbumWindow:
