@@ -929,6 +929,9 @@ class App:
                     self._insert_image(t, img, mine,
                                        lambda u=url: self.client.image_file(u))
                     continue                 # 取得中・取得失敗は下で「[画像]」と出す
+            if m.get("video"):
+                self._render_video(t, m["video"], mine)
+                continue
             img = self.sticker_image(m.get("sticker_id"))
             if img is not None:
                 sid = m["sticker_id"]
@@ -1091,7 +1094,7 @@ class App:
         webbrowser.open(url)
         self.log(f"ブラウザで開きました: {url.split('/')[2]}")
 
-    def _insert_image(self, t, img, mine, file_fn):
+    def _insert_image(self, t, img, mine, file_fn, action=None):
         """画像を 1 行に置く（吹き出しの背景なし・左右寄せのみ）。
 
         クリックで原寸画像を関連付けアプリで開く。file_fn は原寸ファイルの
@@ -1104,7 +1107,8 @@ class App:
         t.tag_add(click_tag, start, "end-1c")
         t.insert("end", "\n")
         t.tag_add("sticker_me" if mine else "sticker_other", start, "end-1c")
-        t.tag_bind(click_tag, "<Button-1>", lambda e: self.open_image(file_fn()))
+        t.tag_bind(click_tag, "<Button-1>",
+                   lambda e: action() if action else self.open_image(file_fn()))
         t.tag_bind(click_tag, "<Enter>", lambda e: t.configure(cursor="hand2"))
         t.tag_bind(click_tag, "<Leave>", lambda e: t.configure(cursor=""))
 
@@ -1118,7 +1122,7 @@ class App:
                 os.startfile(str(path))          # noqa: S606  関連付けアプリで開く
             else:
                 subprocess.Popen(["xdg-open", str(path)])
-            self.log(f"画像を開きました: {Path(path).name}")
+            self.log(f"開きました: {Path(path).name}")
         except Exception as e:
             self.log(f"画像を開けません: {e}")
 
@@ -1163,6 +1167,25 @@ class App:
         return self.remote_image(
             f"timg:{LineClient.talk_image_url(image)}:{size}",
             lambda: self.client.fetch_talk_image(image, size))
+
+    def _render_video(self, t, video, mine):
+        """トークの動画: サムネイル（▶ 付き）と「動画を再生」。クリックで保存して OS の再生アプリで開く。"""
+        bubble = "me" if mine else "other"
+        play = lambda: self.play_talk_video(video)
+        size = self.px(FLEX_IMAGE_MAX_PX)
+        thumb = self.remote_image(
+            f"tvid:{LineClient.talk_image_url(video, preview=True)}:{size}",
+            lambda: _mark_video(self.client.fetch_talk_image(video, size, preview=True)))
+        if thumb is not None:
+            self._insert_image(t, thumb, mine, None, action=play)
+        dur = video.get("duration_ms")
+        label = "動画を再生" + (f"（{dur // 60000}:{dur // 1000 % 60:02d}）" if dur else "")
+        self._insert_link(t, label, None, bubble, icon="🎬", action=play)
+
+    def play_talk_video(self, video):
+        mb = video.get("size")
+        self.log("動画を取得中…" + (f"（{mb / 1048576:.1f} MB）" if mb else ""))
+        self.bg(lambda: self.client.talk_video_file(video), self.open_image)
 
     def flex_image(self, url, fallbacks=()):
         limit = self.px(FLEX_IMAGE_MAX_PX)

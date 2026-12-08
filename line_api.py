@@ -72,6 +72,8 @@ IMAGE_EXT = {"JPEG": "jpg", "PNG": "png", "GIF": "gif", "WEBP": "webp", "BMP": "
 # 手順は nezumi0627/vyline（MIT）の調査結果を参考にしている。
 CTYPE_ALBUM_NOTICE = 16
 CTYPE_IMAGE = 1
+CTYPE_VIDEO = 2
+TALK_VIDEO_MAX_BYTES = 500 * 1024 * 1024   # トークの動画の取得上限
 TALK_IMAGE_MAX_BYTES = 30 * 1024 * 1024   # トークの画像（原寸）の取得上限
 EP_OBS_TALK = "/oa/r/talk"                # トークの画像の置き場（メッセージと同じサーバーの /oa 配下）
 ALBUM_CHANNEL_ID = "1375220249"
@@ -320,21 +322,39 @@ def hkdf_sha256(ikm, info, length):
     return out[:length]
 
 
-def decrypt_file(data, key_material):
-    """暗号化されたトークの画像・ファイルを復号する。
+VIDEO_MAC_CHUNK = 128 * 1024   # 動画の MAC を計算するときの区切り
 
-    keyMaterial から HKDF で 暗号鍵 32 / MAC 鍵 32 / nonce 12 バイトを作り、AES-CTR で復号する。
-    末尾 32 バイトが HMAC として正しければ取り除く。
+
+def decrypt_file(data, key_material):
+    """暗号化されたトークの写真・動画・ファイルを復号する。
+
+    keyMaterial から HKDF で 暗号鍵 32 / MAC 鍵 32 / nonce 12 バイトを作る。
+    末尾 32 バイトは改ざん検査用の HMAC で、計算方法は 2 通りある
+    （LINE Encryption Overview v2.2 / nezumi0627/vyline-api（MIT）を参考）:
+      - 写真・ファイル: HMAC(MAC 鍵, 暗号文)
+      - 動画: 暗号文を 128 KiB ごとに SHA-256 し、それを連結したものの HMAC
+    どちらかが合えば取り除いて AES-CTR で復号する。どちらも合わなければ壊れているとみなす。
     """
     t = hkdf_sha256(key_material, b"FileEncryption", 76)
     enc_key, mac_key, nonce = t[:32], t[32:64], t[64:76]
-    body = data
-    if len(data) > 32:
-        mac = hmac.new(mac_key, data[:-32], hashlib.sha256).digest()
-        if hmac.compare_digest(mac, data[-32:]):
-            body = data[:-32]
+    if len(data) <= 32:
+        raise ValueError("暗号化されたデータが短すぎます")
+    body, tag = data[:-32], data[-32:]
+    file_mac = hmac.new(mac_key, body, hashlib.sha256).digest()
+    if not hmac.compare_digest(file_mac, tag):
+        hashes = b"".join(hashlib.sha256(body[i:i + VIDEO_MAC_CHUNK]).digest()
+                          for i in range(0, len(body), VIDEO_MAC_CHUNK))
+        if not hmac.compare_digest(hmac.new(mac_key, hashes, hashlib.sha256).digest(), tag):
+            raise ValueError("改ざん検査に合いません（データが壊れている可能性があります）")
     d = Cipher(algorithms.AES(enc_key), modes.CTR(nonce + b"\x00" * 4)).decryptor()
     return d.update(body) + d.finalize()
+
+
+def _to_int(v):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
 
 
 def parse_talk_image(meta, msg_id, sealed):
@@ -348,7 +368,9 @@ def parse_talk_image(meta, msg_id, sealed):
         return None
     url = meta.get("DOWNLOAD_URL") or meta.get("PREVIEW_URL")
     if isinstance(url, str) and url.startswith("https://"):
-        return {"kind": "url", "url": url}
+        pv = meta.get("PREVIEW_URL")
+        return {"kind": "url", "url": url,
+                "preview": pv if isinstance(pv, str) and pv.startswith("https://") else None}
     oid, sid = meta.get("OID"), meta.get("SID")
     if sealed:
         if isinstance(oid, str) and isinstance(sid, str) \
@@ -670,18 +692,23 @@ class LineClient:
             album = parse_album_notice(meta)
             if album:
                 msg["album"] = album
-        if msg["ctype"] == CTYPE_IMAGE and isinstance(meta, dict):
-            img = parse_talk_image(meta, msg["id"], bool(m.get(20)))
-            if img:
-                msg["image"] = img
+        media_key = {CTYPE_IMAGE: "image", CTYPE_VIDEO: "video"}.get(msg["ctype"])
+        if media_key and isinstance(meta, dict):
+            media = parse_talk_image(meta, msg["id"], bool(m.get(20)))
+            if media:
+                if media_key == "video":
+                    media["duration_ms"] = _to_int(meta.get("DURATION"))
+                    media["size"] = _to_int(meta.get("FILE_SIZE"))
+                msg[media_key] = media
         replace = meta.get("REPLACE") if isinstance(meta, dict) else None
         if m.get(20):
             try:
                 payload = self.decrypt_payload(m)
                 msg["text"] = payload.get("text")
                 replace = payload.get("REPLACE", replace)
-                if msg.get("image") and payload.get("keyMaterial"):
-                    msg["image"]["key"] = payload["keyMaterial"]   # 暗号化された画像の鍵の素
+                for k in ("image", "video"):
+                    if msg.get(k) and payload.get("keyMaterial"):
+                        msg[k]["key"] = payload["keyMaterial"]   # 暗号化された写真・動画の鍵の素
             except Exception as e:
                 self.log(f"復号失敗 id={msg['id']}: {e}")
                 msg["text"] = None
@@ -818,48 +845,75 @@ class LineClient:
         return base64.b64encode(js.encode()).decode()
 
     @staticmethod
-    def talk_image_url(img):
-        """キャッシュのキーにも使う、画像の URL。"""
+    def talk_image_url(img, preview=False):
+        """キャッシュのキーにも使う、写真・動画の URL。preview=True ならサムネイル。
+
+        暗号化されたものは送信者が記録した置き場（サムネイルは別の「OID__ud-preview」）、
+        暗号化されていないものはメッセージ ID の置き場（サムネイルは「/preview」）。
+        """
         if img["kind"] == "url":
-            return img["url"]
+            return (img.get("preview") or img["url"]) if preview else img["url"]
         if img["kind"] == "sealed":
-            return f"{HOST_GW}{EP_OBS_TALK}/{img['sid']}/{img['oid']}"
-        return f"{HOST_GW}{EP_OBS_TALK}/m/{img['msg_id']}"
+            oid = img["oid"] + ("__ud-preview" if preview else "")
+            return f"{HOST_GW}{EP_OBS_TALK}/{img['sid']}/{oid}"
+        return f"{HOST_GW}{EP_OBS_TALK}/m/{img['msg_id']}" + ("/preview" if preview else "")
 
-    def fetch_talk_image(self, img, max_px):
-        """トークの画像を取得し、max_px 以内の PNG を返す。原寸（復号済み）はキャッシュに残る。"""
+    def _obs_get(self, img, url, limit, what="画像"):
+        """画像サーバーから取得し、暗号化されていれば復号したバイト列を返す。"""
         if img["kind"] == "url":
-            return self.fetch_image(img["url"], max_px)
+            return self._download(url)
+        for renew in (False, True):
+            h = {"User-Agent": USER_AGENT, "X-Line-Application": X_LINE_APP,
+                 "X-Line-Access": self.obs_token(renew), "X-Line-Mid": self.mid,
+                 "x-lal": "ja_JP", "X-LHM": "GET", "X-LPV": "1"}
+            if img["kind"] == "sealed":
+                h["X-Talk-Meta"] = self.talk_meta(img["msg_id"])
+            with self._http().get(url, headers=h, timeout=(10, 60), stream=True) as r:
+                lc = r.headers.get("x-lc")
+                if r.status_code in (401, 403) or lc in ("401", "403"):
+                    continue                       # 合い言葉を取り直して 1 回だけ再試行
+                r.raise_for_status()
+                if lc and lc != "200":
+                    raise TransportError(f"{what}: x-lc={lc}")
+                buf = bytearray()
+                for chunk in r.iter_content(256 * 1024):
+                    buf += chunk
+                    if len(buf) > limit:
+                        raise ValueError(f"{what}が大きすぎます")
+            if not buf:
+                raise TransportError(f"{what}が空でした")
+            data = bytes(buf)
+            if img["kind"] == "sealed":
+                if not img.get("key"):
+                    raise TransportError(f"{what}の鍵がありません（復号できないメッセージ）")
+                data = decrypt_file(data, base64.b64decode(img["key"]))
+            return data
+        raise TransportError(f"{what}: 権限がありません (403)")
 
-        def download(url):
-            for renew in (False, True):
-                h = {"User-Agent": USER_AGENT, "X-Line-Application": X_LINE_APP,
-                     "X-Line-Access": self.obs_token(renew), "X-Line-Mid": self.mid,
-                     "x-lal": "ja_JP", "X-LHM": "GET", "X-LPV": "1"}
-                if img["kind"] == "sealed":
-                    h["X-Talk-Meta"] = self.talk_meta(img["msg_id"])
-                with self._http().get(url, headers=h, timeout=(10, 60), stream=True) as r:
-                    lc = r.headers.get("x-lc")
-                    if r.status_code in (401, 403) or lc in ("401", "403"):
-                        continue                       # 合い言葉を取り直して 1 回だけ再試行
-                    r.raise_for_status()
-                    if lc and lc != "200":
-                        raise TransportError(f"画像: x-lc={lc}")
-                    buf = bytearray()
-                    for chunk in r.iter_content(256 * 1024):
-                        buf += chunk
-                        if len(buf) > TALK_IMAGE_MAX_BYTES:
-                            raise ValueError("画像が大きすぎます")
-                if not buf:
-                    raise TransportError("画像が空でした")
-                data = bytes(buf)
-                if img["kind"] == "sealed":
-                    if not img.get("key"):
-                        raise TransportError("画像の鍵がありません（復号できないメッセージ）")
-                    data = decrypt_file(data, base64.b64decode(img["key"]))
-                return data
-            raise TransportError("画像: 権限がありません (403)")
-        return self.fetch_image(self.talk_image_url(img), max_px, download=download)
+    def fetch_talk_image(self, img, max_px, preview=False):
+        """トークの写真（preview=True なら動画などのサムネイル）を max_px 以内の PNG で返す。
+
+        原寸（復号済み）はキャッシュに残る。
+        """
+        if img["kind"] == "url" and not preview:
+            return self.fetch_image(img["url"], max_px)
+        return self.fetch_image(
+            self.talk_image_url(img, preview), max_px,
+            download=lambda url: self._obs_get(img, url, TALK_IMAGE_MAX_BYTES))
+
+    def talk_video_file(self, video):
+        """トークの動画（暗号化されたものは復号して）を保存して Path を返す。取得済みならそのまま。"""
+        if not (isinstance(video.get("msg_id"), str) and video["msg_id"].isdigit()):
+            raise ValueError("不正なメッセージ ID")
+        path = self.path.parent / "videos" / f"{video['msg_id']}.mp4"
+        if path.exists() and path.stat().st_size > 0:
+            return path
+        data = self._obs_get(video, self.talk_image_url(video), TALK_VIDEO_MAX_BYTES, "動画")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".part")
+        tmp.write_bytes(data)
+        tmp.replace(path)
+        return path
 
     # -- アルバム -------------------------------------------------------
     def album_token(self, renew=False):
